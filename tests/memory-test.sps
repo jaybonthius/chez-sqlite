@@ -1,0 +1,48 @@
+(import (chezscheme) (test) (sqlite) (support))
+
+(define path (scratch-file "memory.db"))
+(define db (sqlite-open path))
+(sqlite-execute-script db "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b BLOB); INSERT INTO t VALUES (1, 'x', zeroblob(1000));")
+(sqlite-create-function! db "twice" 1 (lambda (x) (* 2 x)))
+(sqlite-create-aggregate! db "total" 1 0 + (lambda (n) n))
+
+(define rounds
+  (vector
+    (lambda (i) (sqlite-close (sqlite-open ":memory:")))
+    (lambda (i) (let ([d (sqlite-open path)]) (sqlite-value d "SELECT count(*) FROM t") (sqlite-close d)))
+    (lambda (i) (sqlite-finalize (sqlite-prepare db "SELECT a FROM t WHERE id = ?")))
+    (lambda (i) (sqlite-prepare db "SELECT ?"))
+    (lambda (i) (sqlite-rows db "SELECT a, twice(id) FROM t WHERE id = ?" 1))
+    (lambda (i) (sqlite-value db "SELECT total(id) FROM t"))
+    (lambda (i) (sqlite-value db (format "SELECT ~a" (fxmod i 300))))
+    (lambda (i) (sqlite-execute db "UPDATE t SET a = ? WHERE id = 1" (make-string 100 #\y)))
+    (lambda (i) (guard (c [(sqlite-error? c) #t]) (sqlite-execute db "INSERT INTO t(id) VALUES (1)")))
+    (lambda (i) (guard (c [(sqlite-error? c) #t]) (sqlite-prepare db "SELECT FRM")))
+    (lambda (i) (guard (c [(eq? c 'stop) #t]) (sqlite-for-each (lambda (a) (raise 'stop)) db "SELECT a FROM t")))
+    (lambda (i) (guard (c [(eq? c 'stop) #t])
+                  (sqlite-call-with-transaction db (lambda () (sqlite-execute db "DELETE FROM t WHERE id = 0") (raise 'stop)))))
+    (lambda (i) (let ([b (sqlite-open-blob db "t" "b" 1)]) (sqlite-blob-read b 0 1000) (sqlite-blob-close b)))
+    (lambda (i) (sqlite-open-blob db "t" "b" 1 (sqlite-blob-options read-only)))
+    (lambda (i) (let* ([d (sqlite-open ":memory:")] [b (make-sqlite-backup db d)])
+                  (sqlite-backup-step! b -1) (sqlite-backup-finish b) (sqlite-close d)))
+    (lambda (i) (let ([d (sqlite-open ":memory:")]) (sqlite-prepare d "SELECT 1") (sqlite-close d)))
+    (lambda (i) (sqlite-open ":memory:"))))
+
+(define (run! n)
+  (do ([i 0 (fx+ i 1)]) ((fx= i n))
+    ((vector-ref rounds (fxmod i (vector-length rounds))) i)))
+
+(test "memory stays flat over many opens, prepares, queries and failures"
+  (run! 5000)
+  (let-values ([(c-before scheme-before) (memory-in-use)])
+    (run! 30000)
+    (sqlite-close (sqlite-open ":memory:"))
+    (let-values ([(c-after scheme-after) (memory-in-use)])
+      (sqlite-close (sqlite-open ":memory:"))
+      (let-values ([(c-after scheme-after) (memory-in-use)])
+        (unless (and (< (- c-after c-before) (* 256 1024)) (< (- scheme-after scheme-before) (* 1024 1024)))
+          (printf "C heap ~a to ~a bytes, Scheme heap ~a to ~a bytes\n" c-before c-after scheme-before scheme-after))
+        (check (< (- c-after c-before) (* 256 1024)))
+        (check (< (- scheme-after scheme-before) (* 1024 1024)))))))
+
+(sqlite-close db)
