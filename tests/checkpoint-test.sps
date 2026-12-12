@@ -1,0 +1,41 @@
+(import (chezscheme) (test) (sqlite) (support))
+
+(test "a checkpoint of a WAL database copies its frames back"
+  (let* ([path (scratch-file "checkpoint.db")] [db (sqlite-open path)])
+    (check-equal? "wal" (sqlite-value db "PRAGMA journal_mode = WAL"))
+    (sqlite-execute db "PRAGMA wal_autocheckpoint = 0")
+    (sqlite-execute-script db "CREATE TABLE t(a); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);")
+    (let-values ([(logged checkpointed) (sqlite-checkpoint db)])
+      (check (> logged 0))
+      (check-equal? logged checkpointed))
+    (sqlite-execute db "INSERT INTO t VALUES (3)")
+    (let-values ([(logged checkpointed) (sqlite-checkpoint db (sqlite-checkpoint-mode truncate) "main")])
+      (check-equal? 0 logged)
+      (check-equal? 0 checkpointed))
+    (check-equal? 0 (file-length (open-file-input-port (string-append path "-wal"))))
+    (for-each
+      (lambda (mode) (sqlite-checkpoint db mode))
+      (list (sqlite-checkpoint-mode passive) (sqlite-checkpoint-mode full) (sqlite-checkpoint-mode restart)))
+    (sqlite-close db)))
+
+(test "a database not in WAL mode has nothing to checkpoint"
+  (let ([db (sqlite-open ":memory:")])
+    (let-values ([(logged checkpointed) (sqlite-checkpoint db)])
+      (check-equal? -1 logged)
+      (check-equal? -1 checkpointed))
+    (check-raises sqlite-error? (sqlite-checkpoint db (sqlite-checkpoint-mode passive) "nowhere"))
+    (check-raises assertion-violation? (sqlite-checkpoint db 'soon))
+    (sqlite-close db)))
+
+(test "a checkpoint that must wait for a reader fails as busy after the timeout"
+  (let* ([path (scratch-file "checkpoint-busy.db")] [db (sqlite-open path)] [reader (sqlite-open path)])
+    (sqlite-value db "PRAGMA journal_mode = WAL")
+    (sqlite-execute-script db "CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+    (let ([s (sqlite-prepare reader "SELECT a FROM t")])
+      (check (sqlite-step s))
+      (sqlite-execute db "INSERT INTO t VALUES (2)")
+      (sqlite-set-busy-timeout! db 100)
+      (check-raises sqlite-busy-error? (sqlite-checkpoint db (sqlite-checkpoint-mode restart)))
+      (sqlite-finalize s))
+    (sqlite-close reader)
+    (sqlite-close db)))

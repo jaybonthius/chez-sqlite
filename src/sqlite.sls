@@ -280,21 +280,47 @@
   ;; interrupts disabled: SQLite serializes calls on a connection with a
   ;; mutex that a plain foreign call would wait for without letting other
   ;; threads collect, and an interrupt could otherwise leave a handle
-  ;; between SQLite and its record. A thread that has to wait for the lock
-  ;; waits with interrupts enabled, so that others may collect meanwhile.
+  ;; between SQLite and its record. A thread that has to wait for a lock
+  ;; waits with interrupts enabled, so that others may collect meanwhile;
+  ;; locks of two connections are taken in the order they were opened.
+  (define (try-locks locks)
+    (let loop ([locks locks] [taken '()])
+      (cond
+        [(null? locks) #t]
+        [(mutex-acquire (car locks) #f) (loop (cdr locks) (cons (car locks) taken))]
+        [else (for-each mutex-release taken) #f])))
+
+  (define (call-with-connections connections thunk)
+    (let ([locks (map sqlite-connection-lock connections)])
+      (disable-interrupts)
+      (if (try-locks locks)
+          (let ([result (thunk)])
+            (for-each mutex-release locks)
+            (enable-interrupts)
+            result)
+          (begin
+            (enable-interrupts)
+            (let take ([locks locks])
+              (if (null? locks)
+                  (with-interrupts-disabled (thunk))
+                  (with-mutex (car locks) (take (cdr locks)))))))))
+
   (define-syntax with-connection
     (syntax-rules ()
       [(_ connection e1 e2 ...)
-       (let ([lock (sqlite-connection-lock connection)] [body (lambda () e1 e2 ...)])
-         (disable-interrupts)
-         (if (mutex-acquire lock #f)
-             (let ([result (body)])
-               (mutex-release lock)
-               (enable-interrupts)
-               result)
-             (begin
-               (enable-interrupts)
-               (with-mutex lock (with-interrupts-disabled (body))))))]))
+       (call-with-connections (list connection) (lambda () e1 e2 ...))]))
+
+  (define (in-opening-order a b)
+    (if (< (sqlite-connection-serial a) (sqlite-connection-serial b)) (list a b) (list b a)))
+
+  ;; The destination refers to its backup weakly, so that a backup lost
+  ;; before it finished is released.
+  (define (connection-backup connection)
+    (let ([p (sqlite-connection-backup connection)])
+      (and p (let ([backup (car p)]) (and (not (bwp-object? backup)) backup)))))
+
+  (define (set-connection-backup! connection backup)
+    (sqlite-connection-backup-set! connection (and backup (weak-cons backup '()))))
 
   (define-syntax calling
     (syntax-rules ()
@@ -312,7 +338,7 @@
       [(not (open? connection)) (violation who "connection is closed" connection)]
       [(fx> (sqlite-connection-hook-depth connection) 0)
        (violation who "a connection cannot be used by its own hooks and collations" connection)]
-      [(sqlite-connection-backup connection)
+      [(connection-backup connection)
        (violation who "connection is the destination of an unfinished backup" connection)]
       [else #f]))
 
@@ -348,8 +374,9 @@
 
   ;; SQLite calls back into Scheme from inside a call this library made with
   ;; interrupts disabled. The procedure called runs with interrupts enabled,
-  ;; so that it can be interrupted, collect and wait. A condition it raises
-  ;; is kept, to be raised once SQLite has returned, and a continuation that
+  ;; so that it can collect and wait, but with the timer stopped, so that an
+  ;; engine's time runs out only after it returns. A condition it raises is
+  ;; kept, to be raised once SQLite has returned, and a continuation that
   ;; would leave it is refused: either would cross SQLite's frames. Chez runs
   ;; a winder's out thunk with that winder already removed, so a jump from
   ;; there ends the escape and returns to SQLite normally. On failure the
@@ -357,10 +384,11 @@
   (define (call-from-sqlite connection on-failure thunk)
     (call/cc
       (lambda (return)
-        (let ([disabled (fx- (disable-interrupts) 1)] [done? #f])
+        (let ([disabled (fx- (disable-interrupts) 1)] [ticks 0] [done? #f])
           (enable-interrupts)
           (dynamic-wind #t
             (lambda ()
+              (set! ticks (set-timer 0))
               (do ([i 0 (fx+ i 1)]) ((fx= i disabled)) (enable-interrupts)))
             (lambda ()
               (with-exception-handler
@@ -374,6 +402,7 @@
                     result))))
             (lambda ()
               (do ([i 0 (fx+ i 1)]) ((fx= i disabled)) (disable-interrupts))
+              (set-timer ticks)
               (unless done?
                 (set! done? #t)
                 (record-failure! connection
@@ -407,15 +436,12 @@
         (mutex-release lost-mutex))))
 
   (define (try-locking connections thunk)
-    (let loop ([connections connections] [taken '()])
-      (cond
-        [(null? connections)
-         (thunk)
-         (for-each mutex-release taken)
-         #t]
-        [(mutex-acquire (sqlite-connection-lock (car connections)) #f)
-         (loop (cdr connections) (cons (sqlite-connection-lock (car connections)) taken))]
-        [else (for-each mutex-release taken) #f])))
+    (let ([locks (map sqlite-connection-lock connections)])
+      (and (try-locks locks)
+           (begin
+             (thunk)
+             (for-each mutex-release locks)
+             #t))))
 
   (define (release-lost-object! x)
     (cond
@@ -425,16 +451,16 @@
        (try-locking (list (sqlite-blob-connection x)) (lambda () (close-blob! x)))]
       [(sqlite-backup? x)
        (try-locking (backup-connections x) (lambda () (finish-backup! x)))]
-      [else
-       (let ([backup (sqlite-connection-backup x)])
-         (try-locking (if backup (backup-connections backup) (list x))
-           (lambda () (close! x))))]))
+      [else (try-locking (connections-to-close x) (lambda () (close! x)))]))
 
   (define (backup-connections backup)
-    (let ([source (sqlite-backup-source backup)] [destination (sqlite-backup-destination backup)])
-      (if (< (sqlite-connection-serial source) (sqlite-connection-serial destination))
-          (list source destination)
-          (list destination source))))
+    (in-opening-order (sqlite-backup-source backup) (sqlite-backup-destination backup)))
+
+  ;; Closing a backup's destination finishes the backup, which takes its
+  ;; source's lock too.
+  (define (connections-to-close connection)
+    (let ([backup (connection-backup connection)])
+      (if backup (backup-connections backup) (list connection))))
 
   (define (finalize! s)
     (let ([address (sqlite-statement-address s)])
@@ -452,14 +478,14 @@
     (let ([address (sqlite-backup-address b)])
       (unless (eqv? address 0)
         (sqlite-backup-address-set! b 0)
-        (sqlite-connection-backup-set! (sqlite-backup-destination b) #f)
+        (set-connection-backup! (sqlite-backup-destination b) #f)
         (sqlite3-backup-finish address))))
 
   ;; A connection's statements, blobs and backups that are still open keep
   ;; it as a zombie until each is released (sqlite3_close_v2).
   (define (close! connection)
     (when (open? connection)
-      (let ([backup (sqlite-connection-backup connection)])
+      (let ([backup (connection-backup connection)])
         (when backup (finish-backup! backup)))
       (let-values ([(sql statements) (hashtable-entries (sqlite-connection-cache connection))])
         (hashtable-clear! (sqlite-connection-cache connection))
@@ -519,13 +545,19 @@
     (release-lost!)
     (deliver
       (with-mutex (sqlite-connection-interrupt-lock connection)
-        (with-connection connection
-          (cond
-            [(not (open? connection)) (void)]
-            [(or (fx> (sqlite-connection-calls connection) 0)
-                 (fx> (sqlite-connection-hook-depth connection) 0))
-             (violation who "a connection cannot be closed by a procedure it called" connection)]
-            [else (close! connection)])))))
+        (let retry ()
+          (let* ([connections (connections-to-close connection)]
+                 [result (call-with-connections connections
+                           (lambda ()
+                             (cond
+                               [(not (equal? connections (connections-to-close connection))) #f]
+                               [(not (open? connection)) (void)]
+                               [(or (fx> (sqlite-connection-calls connection) 0)
+                                    (fx> (sqlite-connection-hook-depth connection) 0))
+                                (violation who "a connection cannot be closed by a procedure it called"
+                                  connection)]
+                               [else (close! connection) (void)])))])
+            (or result (retry)))))))
 
   (define (sqlite-interrupt connection)
     (check-connection 'sqlite-interrupt connection)
@@ -1468,13 +1500,10 @@
        (when (eq? source destination)
          (assertion-violationf who "~s cannot be backed up into itself" source))
        (release-lost!)
-       (let ([source-text (c-text source-name)] [destination-text (c-text destination-name)]
-             [connections (if (< (sqlite-connection-serial source) (sqlite-connection-serial destination))
-                              (list source destination)
-                              (list destination source))])
+       (let ([source-text (c-text source-name)] [destination-text (c-text destination-name)])
          (deliver
-           (with-connection (car connections)
-             (with-connection (cadr connections)
+           (call-with-connections (in-opening-order source destination)
+             (lambda ()
                (or (connection-problem who source)
                    (connection-problem who destination)
                    (let ([address (sqlite3-backup-init (sqlite-connection-address destination)
@@ -1485,17 +1514,14 @@
                            (list source-name destination-name) #f)
                          (let ([backup (new-backup source destination address)])
                            (lost backup)
-                           (sqlite-connection-backup-set! destination backup)
+                           (set-connection-backup! destination backup)
                            backup))))))))]))
 
   (define (check-backup who x)
     (unless (sqlite-backup? x) (assertion-violationf who "~s is not an SQLite backup" x)))
 
   (define (with-backup backup thunk)
-    (let ([connections (backup-connections backup)])
-      (with-connection (car connections)
-        (with-connection (cadr connections)
-          (thunk)))))
+    (call-with-connections (backup-connections backup) thunk))
 
   ;; Copies up to pages pages, all of them when pages is negative; returns #t
   ;; once the copy is complete.
@@ -1547,7 +1573,7 @@
             (if (eqv? address 0)
                 (void)
                 (let ([code (begin (sqlite-backup-address-set! backup 0)
-                                   (sqlite-connection-backup-set! (sqlite-backup-destination backup) #f)
+                                   (set-connection-backup! (sqlite-backup-destination backup) #f)
                                    (sqlite3-backup-finish address))])
                   (if (fx= code SQLITE_OK)
                       (void)
