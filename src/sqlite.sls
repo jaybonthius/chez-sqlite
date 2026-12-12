@@ -160,10 +160,19 @@
   ;; SQLite takes and gives text as UTF-8 with an explicit length, so text
   ;; may hold NUL. utf8->string replaces a byte that is not UTF-8 with
   ;; U+FFFD, which valid text may also hold, so only text holding it is
-  ;; checked byte by byte.
+  ;; checked byte by byte; and it drops a leading U+FEFF as a byte order
+  ;; mark, which in SQLite's text is a character like any other.
   (define (utf8->text bytes)
-    (let ([s (utf8->string bytes)])
+    (let ([s (utf8->string-keeping-bom bytes)])
       (and (or (not (string-has-replacement? s)) (utf-8? bytes)) s)))
+
+  (define (utf8->string-keeping-bom bytes)
+    (if (and (fx>= (bytevector-length bytes) 3)
+             (fx= (bytevector-u8-ref bytes 0) #xEF)
+             (fx= (bytevector-u8-ref bytes 1) #xBB)
+             (fx= (bytevector-u8-ref bytes 2) #xBF))
+        (string-append (string #\xFEFF) (utf8->string bytes))
+        (utf8->string bytes)))
 
   (define (string-has-replacement? s)
     (let ([n (string-length s)])
@@ -217,7 +226,7 @@
           (loop (fx+ n 1)))))
 
   (define (c-string->string address)
-    (utf8->string (c-string->bytevector address)))
+    (utf8->string-keeping-bom (c-string->bytevector address)))
 
   ;; A collect-safe call lets other threads collect, and so move an ordinary
   ;; bytevector, while it runs.

@@ -54,7 +54,8 @@
     (lambda (s)
       (check-equal? s (round-trip s))
       (check-equal? "text" (sql-type s)))
-    (list "" "a\x0;b" "\x0;" "héllo" "日本語" "\x1F600;" (make-string 10000 #\x3B1)))
+    (list "" "a\x0;b" "\x0;" "héllo" "日本語" "\x1F600;" (make-string 10000 #\x3B1) "\xFEFF;" "\xFEFF;\xFEFF;a"
+          "a\xFEFF;"))
   (check-equal? 1 (sqlite-value db "SELECT length(?)" "a\x0;b"))
   (check-equal? 3 (sqlite-value db "SELECT octet_length(?)" "a\x0;b")))
 
