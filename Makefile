@@ -78,10 +78,16 @@ differential: build $(SQLITE_BUILD)/sqlite3
 
 # Each level runs in a process of its own, as optimize-level applies to the
 # libraries a process compiles.
-bench:
+bench: build/bench/workload build/bench/calls
 	$(MAKE) build LEVEL=2
 	$(MAKE) build LEVEL=3
-	$(CAP) $(SCHEME) -q --script bench/run.ss '$(SCHEME)' '$(DEPENDENCIES)'
+	$(CAP) $(SCHEME) -q --script bench/run.ss '$(SCHEME)' '$(DEPENDENCIES)' $(ROUNDS)
+
+ROUNDS ?= 5
+
+build/bench/%: bench/%.c $(SQLITE_LIBRARY)
+	@mkdir -p build/bench
+	$(CAP) $(CC) -O2 -I$(SQLITE_BUILD) -o $@ $< $(abspath $(SQLITE_LIBRARY)) $(SYSTEM_LIBRARIES)
 
 clean:
 	rm -rf build

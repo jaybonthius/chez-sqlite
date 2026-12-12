@@ -8,7 +8,8 @@
     sqlite3-limit sqlite3-db-status64 sqlite3-db-config-int sqlite3-load-extension
     sqlite3-wal-checkpoint-v2 sqlite3-commit-hook sqlite3-rollback-hook sqlite3-update-hook
 
-    sqlite3-prepare-v3 sqlite3-finalize sqlite3-reset sqlite3-clear-bindings sqlite3-step
+    sqlite3-prepare-v3 sqlite3-finalize sqlite3-finalize-halted sqlite3-reset sqlite3-reset-halted
+    sqlite3-clear-bindings sqlite3-step
     sqlite3-bind-parameter-count sqlite3-bind-parameter-index sqlite3-bind-parameter-name
     sqlite3-bind-int64 sqlite3-bind-double sqlite3-bind-text64 sqlite3-bind-blob64 sqlite3-bind-null
     sqlite3-column-count sqlite3-column-name sqlite3-column-type sqlite3-column-int64
@@ -96,6 +97,10 @@
       int))
   (define sqlite3-finalize (foreign-procedure __collect_safe (sqlite "sqlite3_finalize") (uptr) int))
   (define sqlite3-reset (foreign-procedure __collect_safe (sqlite "sqlite3_reset") (uptr) int))
+  ;; A statement that has not started, or has run to its end, has nothing
+  ;; left to commit or roll back, so ending it cannot wait.
+  (define sqlite3-finalize-halted (foreign-procedure (sqlite "sqlite3_finalize") (uptr) int))
+  (define sqlite3-reset-halted (foreign-procedure (sqlite "sqlite3_reset") (uptr) int))
   (define sqlite3-clear-bindings (foreign-procedure (sqlite "sqlite3_clear_bindings") (uptr) int))
   (define sqlite3-step (foreign-procedure __collect_safe (sqlite "sqlite3_step") (uptr) int))
   (define sqlite3-bind-parameter-count
