@@ -1,13 +1,3 @@
-"""Runs generated SQL through the binding, the sqlite3 program built from the
-same amalgamation, and Python's sqlite3 module, and compares values, types
-and errors.
-
-The sqlite3 program prints neither error codes nor exact reals, so its side
-wraps each query to print every value's type and bytes, reals as their IEEE
-754 bits, and errors are compared by message. Python is compared only when
-its module runs the same SQLite: on Linux it is pointed at this build with
-LD_LIBRARY_PATH."""
-
 import os
 import random
 import re
@@ -27,13 +17,11 @@ SETUP = [
 ]
 
 
-
 def hexs(b):
     return b.hex().upper()
 
 
 def encode_value(v):
-    """A value as tag and hex payload, the form the cases file uses."""
     if v is None:
         return "n", ""
     if isinstance(v, bool):
@@ -48,7 +36,6 @@ def encode_value(v):
 
 
 def cell(v):
-    """A result value in the canonical form all three sides are reduced to."""
     if v is None:
         return "null:"
     if isinstance(v, int):
@@ -59,8 +46,6 @@ def cell(v):
         return "text:" + hexs(v.encode("utf-8"))
     return "blob:" + hexs(bytes(v))
 
-
-# Values
 
 TEXT_POOL = (list("abcXYZ019 _%'\"\\;,|") + ["\x00", "\t", "\n", "é", "ü", "ß", "日", "本", "\u0301",
              "\ufffd", "\ufeff", "\U0001F600", "\U0010FFFF", "\u2028", "\x7f"])
@@ -92,8 +77,6 @@ def random_value(rng):
 
 
 def literal(rng):
-    """An SQL literal and the value it denotes, or None for literals whose
-    value is computed by SQLite."""
     kind = rng.choice("iirtbn")
     if kind == "i":
         n = rng.choice(INTEGERS[:-4] + [rng.randint(-1000, 1000)])
@@ -107,8 +90,6 @@ def literal(rng):
         return "X'" + hexs(bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 6)))) + "'"
     return "NULL"
 
-
-# Expressions
 
 UNARY = ["(- %s)", "(+ %s)", "(NOT %s)", "(~ %s)", "(%s IS NULL)", "(%s ISNULL)"]
 BINARY = ["+", "-", "*", "/", "%", "||", "=", "<>", "<", "<=", ">", ">=", "AND", "OR", "&", "|", "<<",
@@ -218,8 +199,6 @@ def cases():
     return out
 
 
-# The binding
-
 def run_binding(case_list):
     path_in = os.path.join(OUT, "cases.txt")
     path_out = os.path.join(OUT, "binding.txt")
@@ -249,8 +228,8 @@ def parse_result(fields):
     return ("error", code, fields[2], bytes.fromhex(fields[3]).decode("utf-8", "replace"))
 
 
-# Python's sqlite3 module, run in a child process so that it can be given
-# this build of SQLite.
+# Python's module runs in a child process so that LD_LIBRARY_PATH can give
+# it this build of SQLite; it is compared only when it runs the same version.
 
 def python_side(cases_path, out_path):
     con = sqlite3.connect(":memory:", isolation_level=None)
@@ -303,8 +282,6 @@ def run_python(case_list):
     return version, results
 
 
-# The sqlite3 program
-
 def program_literal(value):
     if value is None or (isinstance(value, float) and value != value):
         return "NULL"
@@ -317,6 +294,9 @@ def program_literal(value):
     return "X'%s'" % hexs(bytes(value))
 
 
+# The sqlite3 program prints neither error codes nor reals exactly, so each
+# query is wrapped to print every value's type and bytes, reals as their
+# IEEE 754 bits, and its errors are compared by message alone.
 def wrapped(sql, columns):
     cells = []
     for i in range(columns):
@@ -365,8 +345,6 @@ def run_program(case_list):
     return results
 
 
-# Comparison
-
 def valid_utf8(hex_payload):
     try:
         bytes.fromhex(hex_payload).decode("utf-8")
@@ -376,8 +354,6 @@ def valid_utf8(hex_payload):
 
 
 def same(binding, other, codes):
-    """Whether two results agree; codes says whether the other side reports
-    error codes."""
     if binding[0] == "ok" and other[0] == "ok":
         return binding[1] == other[1]
     if binding[0] == "error" and binding[2] == "decoding":

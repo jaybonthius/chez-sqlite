@@ -11,7 +11,6 @@
         (unless (string=? parent "") (ensure-directory parent)))
       (mkdir path)))
 
-  ;; A path to a database file of that name, with no database there.
   (define (scratch-file name)
     (ensure-directory scratch-directory)
     (let ([path (string-append scratch-directory "/" name)])
@@ -22,8 +21,6 @@
         '("" "-journal" "-wal" "-shm"))
       path))
 
-  ;; Runs thunk in a new thread; the procedure returned waits for it and
-  ;; returns its value, or raises what it raised.
   (define (spawn thunk)
     (let ([m (make-mutex)] [c (make-condition)] [done? #f] [value #f] [raised #f])
       (fork-thread

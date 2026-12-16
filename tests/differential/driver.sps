@@ -35,14 +35,12 @@
 
 ;; utf8->string drops a leading U+FEFF as a byte order mark.
 (define (text bytes)
-  (if (and (>= (bytevector-length bytes) 3) (equal? (list 239 187 191) (bytevector->u8-list (bytevector-copy-prefix bytes))))
+  (if (and (>= (bytevector-length bytes) 3)
+           (= (bytevector-u8-ref bytes 0) #xEF)
+           (= (bytevector-u8-ref bytes 1) #xBB)
+           (= (bytevector-u8-ref bytes 2) #xBF))
       (string-append (string #\xFEFF) (utf8->string bytes))
       (utf8->string bytes)))
-
-(define (bytevector-copy-prefix bytes)
-  (let ([prefix (make-bytevector 3)])
-    (bytevector-copy! bytes 0 prefix 0 3)
-    prefix))
 
 (define (parameter field)
   (let ([parts (split field #\/)])

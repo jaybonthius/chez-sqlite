@@ -19,6 +19,7 @@
     (check-raises assertion-violation? (sqlite-blob-read b 99 2))
     (check-raises assertion-violation? (sqlite-blob-write! b 98 #vu8(1 2 3)))
     (check-raises assertion-violation? (sqlite-blob-read b -1 1))
+    (check-raises assertion-violation? (sqlite-blob-read b 0 (expt 2 40)))
     (check-raises assertion-violation? (sqlite-blob-write! b 0 "text"))
     (sqlite-blob-close b)
     (check-raises assertion-violation? (sqlite-blob-read b 0 1))

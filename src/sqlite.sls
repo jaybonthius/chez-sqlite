@@ -273,7 +273,8 @@
       (lambda (new)
         (lambda ()
           (new (next-serial!) (make-mutex) (make-mutex) (make-mutex) (make-condition)
-               0 5000 #f #f (make-hashtable string-hash string=?) (make-weak-eq-hashtable) 0 0 0 #f
+               0 5000 #f #f (make-hashtable string-hash string=?) (make-ephemeron-eq-hashtable) 0 0 0
+               #f
                (make-hashtable equal-hash equal?) #f)))))
 
   ;; kind is own for a statement a caller prepared, cached for one in its
@@ -283,11 +284,22 @@
   (define-record-type (sqlite-statement new-statement sqlite-statement?)
     (nongenerative) (sealed #t)
     (fields connection sql kind (mutable address) (mutable state) (mutable columns)
-            (mutable stamp) (mutable in-use?))
+            (mutable stamp) (mutable slot))
     (protocol
       (lambda (new)
         (lambda (connection sql kind address)
           (new connection sql kind address 'ready 0 0 #f)))))
+
+  ;; A slot holds its cached statement only while no call is using it, so
+  ;; that a statement a continuation left in the middle of its rows becomes
+  ;; unreachable and is released as any lost statement is.
+  (define-record-type cache-slot
+    (nongenerative) (sealed #t)
+    (fields sql (mutable statement) (mutable removed?))
+    (protocol
+      (lambda (new)
+        (lambda (sql)
+          (new sql #f #f)))))
 
   (define-record-type (sqlite-backup new-backup sqlite-backup?)
     (nongenerative) (sealed #t)
@@ -476,7 +488,11 @@
   (define (release-lost-object! x)
     (cond
       [(sqlite-statement? x)
-       (try-locking (list (sqlite-statement-connection x)) (lambda () (finalize! x)))]
+       (try-locking (list (sqlite-statement-connection x))
+         (lambda ()
+           (when (eq? (sqlite-statement-kind x) 'cached)
+             (remove-cached! (sqlite-statement-connection x) x))
+           (finalize! x)))]
       [(sqlite-blob? x)
        (try-locking (list (sqlite-blob-connection x)) (lambda () (close-blob! x)))]
       [(sqlite-backup? x)
@@ -520,9 +536,15 @@
     (when (open? connection)
       (let ([backup (connection-backup connection)])
         (when backup (finish-backup! backup)))
-      (let-values ([(sql statements) (hashtable-entries (sqlite-connection-cache connection))])
+      (let ([slots (hashtable-values (sqlite-connection-cache connection))])
         (hashtable-clear! (sqlite-connection-cache connection))
-        (vector-for-each finalize! statements))
+        (hashtable-clear! (sqlite-connection-cache-by-identity connection))
+        (vector-for-each
+          (lambda (slot)
+            (cache-slot-removed?-set! slot #t)
+            (let ([s (cache-slot-statement slot)])
+              (when s (finalize! s))))
+          slots))
       (let ([address (sqlite-connection-address connection)])
         (sqlite-connection-address-set! connection 0)
         (sqlite3-close-v2 address))))
@@ -592,14 +614,29 @@
                                [else (close! connection) (void)])))])
             (or result (retry)))))))
 
+  ;; A close holds the interrupt lock while it waits for the connection's
+  ;; lock, so a thread that can take the connection's lock at once, as one
+  ;; in a procedure that its own query called can, interrupts under that
+  ;; instead. Either lock keeps a close from freeing the connection during
+  ;; sqlite3_interrupt; only a thread waiting in the busy handler needs
+  ;; waking, and it holds the connection's lock.
   (define (sqlite-interrupt connection)
     (check-connection 'sqlite-interrupt connection)
-    (with-mutex (sqlite-connection-interrupt-lock connection)
-      (let ([address (sqlite-connection-address connection)])
-        (unless (eqv? address 0)
-          (sqlite3-interrupt address)
+    (let ([lock (sqlite-connection-lock connection)])
+      (unless (with-interrupts-disabled
+                (and (mutex-acquire lock #f)
+                     (begin
+                       (interrupt! connection)
+                       (mutex-release lock)
+                       #t)))
+        (with-mutex (sqlite-connection-interrupt-lock connection)
+          (interrupt! connection)
           (with-mutex (sqlite-connection-wake-lock connection)
             (condition-broadcast (sqlite-connection-wake connection)))))))
+
+  (define (interrupt! connection)
+    (let ([address (sqlite-connection-address connection)])
+      (unless (eqv? address 0) (sqlite3-interrupt address))))
 
   ;; SQLite's own handler sleeps through an interrupt; this one waits on a
   ;; condition that sqlite-interrupt signals. Its delays are those of
@@ -667,8 +704,6 @@
                  (or (connection-problem who connection)
                      (sqlite3-get-autocommit (sqlite-connection-address connection)))))])
       (not (fx= r 0))))
-
-  ;; Statements
 
   (define (check-sql who sql)
     (unless (string? sql) (assertion-violationf who "~s is not SQL text" sql))
@@ -758,56 +793,71 @@
   ;; a query run from inside another's procedure on the same SQL gets a
   ;; temporary statement of its own.
   (define (cached-statement! who connection sql)
-    (let ([s (cache-ref connection sql)])
+    (let ([slot (cache-ref connection sql)])
       (cond
-        [(and s (not (sqlite-statement-in-use? s))) (use! connection s) s]
-        [s (prepare-one! who connection sql 'temporary)]
+        [(and slot (cache-slot-statement slot))
+         => (lambda (s)
+              (cache-slot-statement-set! slot #f)
+              (touch! connection s)
+              s)]
+        [slot (prepare-one! who connection sql 'temporary)]
         [else
          (release-lost!)
-         (let ([s (prepare-one! who connection sql (if (make-room! connection) 'cached 'temporary))])
-           (when (and (sqlite-statement? s) (eq? (sqlite-statement-kind s) 'cached))
-             (hashtable-set! (sqlite-connection-cache connection) (sqlite-statement-sql s) s)
-             (use! connection s))
-           s)])))
+         (if (make-room! connection)
+             (prepare-cached! who connection sql)
+             (prepare-one! who connection sql 'temporary))])))
+
+  (define (prepare-cached! who connection sql)
+    (let ([s (prepare-one! who connection sql 'cached)])
+      (when (sqlite-statement? s)
+        (let ([slot (make-cache-slot (sqlite-statement-sql s))])
+          (sqlite-statement-slot-set! s slot)
+          (hashtable-set! (sqlite-connection-cache connection) (cache-slot-sql slot) slot)
+          (hashtable-set! (sqlite-connection-cache-by-identity connection) sql slot)
+          (touch! connection s)))
+      s))
 
   ;; Hashing SQL text costs more than the rest of a short query's work in
   ;; Scheme, so the string object a caller passes is remembered too: most
   ;; SQL is a literal passed again and again. A string changed since is
   ;; told by its text.
   (define (cache-ref connection sql)
-    (let ([s (hashtable-ref (sqlite-connection-cache-by-identity connection) sql #f)])
-      (if (and s (not (eqv? 0 (sqlite-statement-address s))) (string=? sql (sqlite-statement-sql s)))
-          s
-          (let ([s (hashtable-ref (sqlite-connection-cache connection) sql #f)])
-            (when s (hashtable-set! (sqlite-connection-cache-by-identity connection) sql s))
-            s))))
+    (let ([slot (hashtable-ref (sqlite-connection-cache-by-identity connection) sql #f)])
+      (if (and slot (not (cache-slot-removed? slot)) (string=? sql (cache-slot-sql slot)))
+          slot
+          (let ([slot (hashtable-ref (sqlite-connection-cache connection) sql #f)])
+            (when slot (hashtable-set! (sqlite-connection-cache-by-identity connection) sql slot))
+            slot))))
 
-  (define (use! connection s)
+  (define (touch! connection s)
     (let ([clock (+ (sqlite-connection-cache-clock connection) 1)])
       (sqlite-connection-cache-clock-set! connection clock)
-      (sqlite-statement-stamp-set! s clock)
-      (sqlite-statement-in-use?-set! s #t)))
+      (sqlite-statement-stamp-set! s clock)))
+
+  (define (remove-cached! connection s)
+    (let ([slot (sqlite-statement-slot s)])
+      (unless (cache-slot-removed? slot)
+        (cache-slot-removed?-set! slot #t)
+        (hashtable-delete! (sqlite-connection-cache connection) (cache-slot-sql slot)))))
 
   ;; The least recently used statement not in use is evicted; the search
   ;; happens only when a new statement would overflow the cache.
   (define (make-room! connection)
     (let ([cache (sqlite-connection-cache connection)])
       (or (fx< (hashtable-size cache) statement-cache-size)
-          (let-values ([(keys statements) (hashtable-entries cache)])
-            (let ([oldest (fold-left
-                            (lambda (oldest s)
-                              (if (and (not (sqlite-statement-in-use? s))
-                                       (or (not oldest)
-                                           (< (sqlite-statement-stamp s) (sqlite-statement-stamp oldest))))
+          (let ([oldest (fold-left
+                          (lambda (oldest slot)
+                            (let ([s (cache-slot-statement slot)])
+                              (if (and s (or (not oldest) (< (sqlite-statement-stamp s) (sqlite-statement-stamp oldest))))
                                   s
-                                  oldest))
-                            #f
-                            (vector->list statements))])
-              (and oldest
-                   (begin
-                     (hashtable-delete! cache (sqlite-statement-sql oldest))
-                     (finalize! oldest)
-                     #t)))))))
+                                  oldest)))
+                          #f
+                          (vector->list (hashtable-values cache)))])
+            (and oldest
+                 (begin
+                   (remove-cached! connection oldest)
+                   (finalize! oldest)
+                   #t))))))
 
   (define (halted? s) (memq (sqlite-statement-state s) '(ready done)))
 
@@ -821,9 +871,7 @@
       (sqlite-statement-state-set! s 'ready)
       (take-failure! connection)))
 
-  ;; Gives back a statement taken for one call: a cached one to the cache,
-  ;; reset and without bindings; a temporary one finalized; the caller's
-  ;; own reset. Returns a failure that resetting raised in a callback.
+  ;; Returns a failure that resetting raised in a callback.
   (define (give-back! s)
     (let ([connection (sqlite-statement-connection s)])
       (cond
@@ -834,10 +882,8 @@
          (let ([failure (reset! s)])
            (when (eq? (sqlite-statement-kind s) 'cached)
              (sqlite3-clear-bindings (sqlite-statement-address s))
-             (sqlite-statement-in-use?-set! s #f))
+             (cache-slot-statement-set! (sqlite-statement-slot s) s))
            failure)])))
-
-  ;; Binding
 
   (define (bindable? v)
     (or (fixnum? v) (flonum? v) (string? v) (bytevector? v) (not v)
@@ -850,8 +896,6 @@
       (assertion-violationf who
         "~s is not an SQL value: an integer of 64 bits, a flonum, a string, a bytevector or #f" v)))
 
-  ;; Arguments are all values, bound by position, or all (name . value)
-  ;; pairs, bound by name.
   (define (check-arguments who arguments)
     (cond
       [(null? arguments) (void)]
@@ -876,8 +920,7 @@
       [(not v) (sqlite3-bind-null address i)]
       [else (sqlite3-bind-int64 address i v)]))
 
-  ;; Resets the statement and binds every one of its parameters; arguments
-  ;; were checked by check-arguments.
+  ;; The arguments were checked by check-arguments.
   (define (bind! who s arguments)
     (let* ([connection (sqlite-statement-connection s)]
            [failure (and (not (eq? (sqlite-statement-state s) 'ready)) (reset! s))]
@@ -934,8 +977,6 @@
             (reset! s)
             (void)))))
 
-  ;; Stepping
-
   ;; Returns #t for a row, #f when done, or a failure, which leaves the
   ;; statement reset.
   ;; A statement's columns can change only when SQLite prepares it again,
@@ -969,9 +1010,7 @@
         (or (statement-problem who s)
             (step! who s)))))
 
-  ;; Column readers
-
-  (define (column-text who s address i)
+  (define (column-text who address i)
     (let ([p (sqlite3-column-text address i)])
       (if (eqv? p 0)
           (if (fx= (sqlite3-column-type address i) SQLITE_NULL) #f (out-of-memory who))
@@ -994,12 +1033,12 @@
             (memcpy-from-c bytes p n)
             bytes))))
 
-  (define (column-value who s address i)
+  (define (column-value who address i)
     (let ([type (sqlite3-column-type address i)])
       (cond
         [(fx= type SQLITE_INTEGER) (sqlite3-column-int64 address i)]
         [(fx= type SQLITE_FLOAT) (sqlite3-column-double address i)]
-        [(fx= type SQLITE_TEXT) (column-text who s address i)]
+        [(fx= type SQLITE_TEXT) (column-text who address i)]
         [(fx= type SQLITE_BLOB) (column-blob who address i)]
         [else #f])))
 
@@ -1030,13 +1069,13 @@
       (if (and (fl= v 0.0) (fx= (sqlite3-column-type address i) SQLITE_NULL)) #f v)))
 
   (define-column-reader (sqlite-column-text s address i)
-    (column-text 'sqlite-column-text s address i))
+    (column-text 'sqlite-column-text address i))
 
   (define-column-reader (sqlite-column-blob s address i)
     (column-blob 'sqlite-column-blob address i))
 
   (define-column-reader (sqlite-column-ref s address i)
-    (column-value 'sqlite-column-ref s address i))
+    (column-value 'sqlite-column-ref address i))
 
   (define-column-reader (sqlite-column-type s address i)
     (let ([type (sqlite3-column-type address i)])
@@ -1066,8 +1105,6 @@
                   (let ([p (sqlite3-column-name address i)])
                     (if (eqv? p 0) (out-of-memory who) (c-string->string p)))
                   (violation who "index is not a column of the statement" i)))))))
-
-  ;; Whole results
 
   (define (check-procedure who x)
     (unless (procedure? x) (assertion-violationf who "~s is not a procedure" x)))
@@ -1119,10 +1156,10 @@
   ;; statement to be finalized once unreachable.
   (define (with-statement-calling who connection sql arguments proc)
     (with-statement who connection sql arguments
-      (lambda (next! give-back!)
+      (lambda (next! give-back-early!)
         (with-exception-handler
           (lambda (c)
-            (when (serious? c) (give-back!))
+            (when (serious? c) (give-back-early!))
             (raise-continuable c))
           (lambda () (proc next!))))))
 
@@ -1131,7 +1168,7 @@
       (let loop ([i (fx- (sqlite-statement-columns s) 1)] [row '()])
         (if (fx< i 0)
             row
-            (let ([v (column-value who s address i)])
+            (let ([v (column-value who address i)])
               (if (failure? v) v (loop (fx- i 1) (cons v row))))))))
 
   (define (read-row-vector who s)
@@ -1141,7 +1178,7 @@
       (let loop ([i 0])
         (if (fx= i n)
             row
-            (let ([v (column-value who s address i)])
+            (let ([v (column-value who address i)])
               (if (failure? v) v (begin (vector-set! row i v) (loop (fx+ i 1)))))))))
 
   (define (read-nothing who s) #t)
@@ -1175,7 +1212,7 @@
     (define who 'sqlite-rows)
     (check-whole who connection sql arguments)
     (with-statement who connection sql arguments
-      (lambda (next! give-back!)
+      (lambda (next! give-back-early!)
         (let loop ([rows '()])
           (let ([row (next! read-row-vector #f)])
             (if row (loop (cons row rows)) (reverse rows)))))))
@@ -1184,13 +1221,13 @@
     (define who 'sqlite-row)
     (check-whole who connection sql arguments)
     (with-statement who connection sql arguments
-      (lambda (next! give-back!) (next! read-row-vector #t))))
+      (lambda (next! give-back-early!) (next! read-row-vector #t))))
 
   (define (sqlite-value connection sql . arguments)
     (define who 'sqlite-value)
     (check-whole who connection sql arguments)
     (let ([row (with-statement who connection sql arguments
-                 (lambda (next! give-back!) (next! read-row-vector #t)))])
+                 (lambda (next! give-back-early!) (next! read-row-vector #t)))])
       (cond
         [(not row) (errorf who "query returned no row: ~a" (if (string? sql) sql (sqlite-statement-sql sql)))]
         [(fx= 0 (vector-length row)) (errorf who "query returned no column")]
@@ -1198,7 +1235,7 @@
 
   (define (run! who connection sql arguments)
     (with-statement who connection sql arguments
-      (lambda (next! give-back!)
+      (lambda (next! give-back-early!)
         (let loop ()
           (when (next! read-nothing #f) (loop))))))
 
@@ -1231,8 +1268,6 @@
                                  [(eq? r #t) (run)]
                                  [(failure? r) (finalize! s) r]
                                  [else (finalize! s) tail]))))]))))))))))
-
-  ;; Transactions
 
   (define savepoint "\"sqlite-transaction\"")
 
@@ -1280,10 +1315,10 @@
     (let ([outer? (autocommit? who connection)])
       (when (and mode (not outer?))
         (assertion-violationf who "a transaction inside another cannot have a mode: ~s" mode))
-      (let ([undone? #f])
+      (let ([finished? #f])
         (define (undo!)
-          (unless undone?
-            (set! undone? #t)
+          (unless finished?
+            (set! finished? #t)
             (unless (autocommit? who connection)
               (if outer?
                   (run-sql! who connection "ROLLBACK")
@@ -1300,17 +1335,15 @@
                 (raise-continuable c))
               thunk))
           (lambda results
-            (unless undone?
+            (unless finished?
               (with-exception-handler
                 (lambda (c)
                   (when (serious? c) (undo!))
                   (raise-continuable c))
                 (lambda ()
                   (run-sql! who connection (if outer? "COMMIT" (string-append "RELEASE " savepoint)))
-                  (set! undone? #t))))
+                  (set! finished? #t))))
             (apply values results))))))
-
-  ;; Functions, aggregates and collations
 
   (define (value->scheme who v)
     (let ([type (sqlite3-value-type v)])
@@ -1372,6 +1405,18 @@
 
   ;; SQLite keeps the entry points it is given; the code objects behind
   ;; them stay reachable from the connection until SQLite drops them.
+  ;; SQLite folds only ASCII letters in function and collation names, so
+  ;; folding any other letter would let one registration drop another's
+  ;; code while SQLite still calls it.
+  (define (sql-name-key name)
+    (let ([key (string-copy name)])
+      (let loop ([i 0])
+        (if (fx= i (string-length key))
+            key
+            (let ([c (string-ref key i)])
+              (when (char<=? #\A c #\Z) (string-set! key i (char-downcase c)))
+              (loop (fx+ i 1)))))))
+
   (define (register! who connection key irritant callables register)
     (deliver
       (with-connection connection
@@ -1386,7 +1431,7 @@
                 [else (sqlite-failure who connection code (list irritant) #f)]))))))
 
   (define (register-function! who connection name arity flags callables x-func x-step x-final)
-    (register! who connection (list 'function (string-foldcase name) arity) name callables
+    (register! who connection (list 'function (sql-name-key name) arity) name callables
       (lambda (address)
         (sqlite3-create-function-v2 address name arity flags 0 x-func x-step x-final 0))))
 
@@ -1472,7 +1517,7 @@
     (register-function! who connection name arity SQLITE_UTF8 '() 0 0 0))
 
   (define (register-collation! who connection name callables entry)
-    (register! who connection (list 'collation (string-foldcase name)) name callables
+    (register! who connection (list 'collation (sql-name-key name)) name callables
       (lambda (address)
         (sqlite3-create-collation-v2 address name SQLITE_UTF8 0 entry 0))))
 
@@ -1506,8 +1551,6 @@
     (check-connection who connection)
     (check-name who "collation name" name)
     (register-collation! who connection name '() 0))
-
-  ;; Hooks
 
   (define (set-hook! who connection key proc make-entry register)
     (check-connection who connection)
@@ -1562,8 +1605,6 @@
                       rowid))))
           (uptr int uptr uptr integer-64) void))
       sqlite3-update-hook))
-
-  ;; Backup
 
   (define (check-schema who x)
     (check-name who "database name" x))
@@ -1660,8 +1701,6 @@
                       (void)
                       (code-failure who code (sqlite3-errstr code) '())))))))))
 
-  ;; Blobs
-
   (define sqlite-open-blob
     (case-lambda
       [(connection table column rowid)
@@ -1729,15 +1768,15 @@
     (check-blob who blob)
     (check-count who "blob offset" offset)
     (check-count who "byte count" count)
-    (let ([bytes (make-immobile-bytevector count)])
-      (deliver
-        (with-connection (sqlite-blob-connection blob)
-          (or (blob-problem who blob)
-              (blob-range-problem who blob offset count)
-              (let ([code (sqlite3-blob-read (sqlite-blob-address blob) bytes count offset)])
-                (if (fx= code SQLITE_OK)
-                    bytes
-                    (sqlite-failure who (sqlite-blob-connection blob) code '() #f))))))))
+    (deliver
+      (with-connection (sqlite-blob-connection blob)
+        (or (blob-problem who blob)
+            (blob-range-problem who blob offset count)
+            (let* ([bytes (make-immobile-bytevector count)]
+                   [code (sqlite3-blob-read (sqlite-blob-address blob) bytes count offset)])
+              (if (fx= code SQLITE_OK)
+                  bytes
+                  (sqlite-failure who (sqlite-blob-connection blob) code '() #f)))))))
 
   (define (sqlite-blob-write! blob offset bytes)
     (define who 'sqlite-blob-write!)
@@ -1773,8 +1812,6 @@
                     [(fx= code SQLITE_OK) (void)]
                     [(open? connection) (sqlite-failure who connection code '() #f)]
                     [else (code-failure who code (sqlite3-errstr code) '())]))))))))
-
-  ;; Checkpoints, extensions, limits and status
 
   ;; Returns the number of frames in the write-ahead log and the number
   ;; checkpointed, both -1 when the database is not in WAL mode. With no

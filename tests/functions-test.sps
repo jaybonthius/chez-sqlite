@@ -35,6 +35,12 @@
   (sqlite-create-function! db "Version_Of" 0 (lambda () 2))
   (check-equal? 2 (sqlite-value db "SELECT version_of()")))
 
+(test "names that differ in letters outside ASCII name different functions, as in SQLite"
+  (sqlite-create-function! db "\xE4;" 0 (lambda () 1))
+  (sqlite-create-function! db "\xC4;" 0 (lambda () 2))
+  (full-collect)
+  (check-equal? '#(1 2) (sqlite-row db "SELECT \xE4;(), \xC4;()")))
+
 (test "a removed function is gone"
   (sqlite-create-function! db "gone" 0 (lambda () 1))
   (sqlite-remove-function! db "gone" 0)

@@ -44,6 +44,22 @@
     (check-raises assertion-violation? (sqlite-step s))
     (sqlite-close db)))
 
+(test "a procedure SQLite called may interrupt its own query while another thread closes"
+  (let* ([db (sqlite-open ":memory:")] [m (make-mutex)] [called (make-condition)] [called? #f])
+    (sqlite-create-function! db "interrupt_after_close_starts" 0
+      (lambda ()
+        (with-mutex m (set! called? #t) (condition-broadcast called))
+        (sleep-milliseconds 100)
+        (sqlite-interrupt db)
+        1))
+    (let ([query (spawn (lambda ()
+                          (guard (c [(sqlite-interrupt-error? c) 'interrupted])
+                            (sqlite-value db
+                              "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c WHERE x = interrupt_after_close_starts()"))))])
+      (with-mutex m (let loop () (unless called? (condition-wait called m) (loop))))
+      (sqlite-close db)
+      (check-equal? 'interrupted (query)))))
+
 (test "every procedure checks its arguments"
   (let ([db (sqlite-open ":memory:")])
     (for-each

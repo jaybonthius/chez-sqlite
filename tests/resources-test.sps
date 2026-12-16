@@ -71,6 +71,22 @@
     (sqlite-close writer)
     (sqlite-close db)))
 
+(test "a continuation that leaves a query's procedure leaves its statement to be released once lost"
+  (let* ([path (scratch-file "resources-escape.db")] [db (sqlite-open path)] [writer (sqlite-open path)])
+    (define (statement-memory)
+      (let-values ([(current highest) (sqlite-status db (sqlite-status-name statement-used))]) current))
+    (sqlite-execute-script db "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);")
+    (sqlite-set-busy-timeout! writer 0)
+    (check-equal? 1 (call/cc (lambda (k) (sqlite-for-each (lambda (a) (k a)) db "SELECT a FROM t"))))
+    (check-raises sqlite-busy-error? (sqlite-execute writer "INSERT INTO t VALUES (3)"))
+    (drain!)
+    (sqlite-execute writer "INSERT INTO t VALUES (3)")
+    (let ([before (statement-memory)])
+      (check-equal? 3 (sqlite-fold (lambda (n a) (+ n 1)) 0 db "SELECT a FROM t"))
+      (check (> (statement-memory) before)))
+    (sqlite-close writer)
+    (sqlite-close db)))
+
 (test "a query run from inside another's procedure, on the same SQL, has a statement of its own"
   (let ([db (sqlite-open ":memory:")])
     (sqlite-execute-script db "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3);")
