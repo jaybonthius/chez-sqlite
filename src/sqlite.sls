@@ -1169,19 +1169,24 @@
         (unless given-back? (deliver (with-connection connection (give-back-once!))))
         result)))
 
-  ;; The statement is given back when a raise leaves the caller's
-  ;; procedure, and not when a handler returns to it, as its rows then go
-  ;; on.
+  ;; A serious condition gives the statement back when its raise leaves the
+  ;; caller's procedure, and not when a handler returns to it, as the rows
+  ;; then go on. Any other condition passes on without a winder, since a
+  ;; guard that does not catch it leaves and re-enters on its way to a
+  ;; handler that may return; a statement such a condition does leave is
+  ;; released once lost, as after any escape.
   (define (with-statement-calling who connection sql arguments proc)
     (with-statement who connection sql arguments
       (lambda (next! give-back-early!)
         (with-exception-handler
-          (lambda (c) (call-leaving (lambda () (raise-continuable c)) give-back-early!))
+          (lambda (c)
+            (if (serious? c)
+                (call-leaving (lambda () (raise-continuable c)) give-back-early!)
+                (raise-continuable c)))
           (lambda () (proc next!))))))
 
-  ;; A winder that exists only while a condition passes to outer handlers
-  ;; runs at an escape from it, but not when an engine suspends the thunk
-  ;; that raised it.
+  ;; The winder exists only while a condition passes to outer handlers, so
+  ;; an engine that suspends the thunk that raised it does not run it.
   (define (call-leaving thunk leave!)
     (let ([returned? #f])
       (dynamic-wind
@@ -1330,15 +1335,15 @@
     (check-connection 'sqlite-rollback connection)
     (run-sql! 'sqlite-rollback connection "ROLLBACK"))
 
-  ;; A raised condition rolls back, as Racket's call-with-transaction and
-  ;; sql-de-lite do; a dynamic-wind exit would also roll back a transaction
-  ;; whose thread an engine or a coroutine merely suspended. A serious
-  ;; condition rolls back as it is raised, as a handler returning from one
-  ;; raised by raise raises again where no winder of this procedure sees it;
-  ;; any other rolls back when its raise leaves the thunk, so a warning whose
-  ;; handler returns leaves the transaction going on. When SQLite has
-  ;; already rolled back, as an interrupt or ON CONFLICT ROLLBACK does,
-  ;; autocommit is back on and nothing is left to undo.
+  ;; Any condition that reaches the transaction rolls it back and is raised
+  ;; again, as Racket's call-with-transaction and sql-de-lite do. A winder
+  ;; would also roll back a transaction whose thread an engine or a
+  ;; coroutine merely suspended, and one that exists only while a condition
+  ;; passes to outer handlers runs when a guard there leaves to test its
+  ;; clauses and re-enters to pass the condition on, after which the thunk
+  ;; could go on outside the transaction. When SQLite has already rolled
+  ;; back, as an interrupt or ON CONFLICT ROLLBACK does, autocommit is back
+  ;; on and nothing is left to undo.
   (define sqlite-call-with-transaction
     (case-lambda
       [(connection thunk) (call-with-transaction 'sqlite-call-with-transaction connection thunk #f)]
@@ -1363,12 +1368,8 @@
                     (run-sql! who connection (string-append "ROLLBACK TO " savepoint))
                     (run-sql! who connection (string-append "RELEASE " savepoint)))))))
         (define (undoing thunk)
-          (with-exception-handler
-            (lambda (c)
-              (if (serious? c)
-                  (begin (undo!) (raise-continuable c))
-                  (call-leaving (lambda () (raise-continuable c)) undo!)))
-            thunk))
+          (guard (c [#t (undo!) (raise c)])
+            (thunk)))
         (run-sql! who connection
           (if outer? (transaction-begin-sql (or mode 'deferred)) (string-append "SAVEPOINT " savepoint)))
         (call-with-values

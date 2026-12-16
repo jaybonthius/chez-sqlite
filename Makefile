@@ -70,7 +70,7 @@ test: $(TESTS:%=run/%)
 
 $(TESTS:%=run/%): run/%: build
 	@err=$$(mktemp); \
-	SCHEME='$(SCHEME)' LIBDIRS='$(LIBDIRS)' $(CAP) $(SCHEME) --libdirs '$(LIBDIRS)' --program ./$(OBJ)/$(*:.sps=.so) 2> $$err; \
+	$(CAP) $(SCHEME) --libdirs '$(LIBDIRS)' --program ./$(OBJ)/$(*:.sps=.so) 2> $$err; \
 	status=$$?; cat $$err >&2; \
 	if [ $$status -ne 0 ] || [ -s $$err ]; then rm -f $$err; echo "FAIL $*" >&2; exit 1; fi; \
 	rm -f $$err

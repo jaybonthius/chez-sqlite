@@ -122,6 +122,24 @@
     (check-equal? '(3 2 1) seen)
     (sqlite-close db)))
 
+(test "a warning whose handler returns through a guard that does not catch it leaves the rows going on"
+  (let ([db (sqlite-open ":memory:")] [seen '()])
+    (sqlite-execute-script db "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3);")
+    (check-equal? 'done
+      (guard (c [(assertion-violation? c) 'ended])
+        (with-exception-handler
+          (lambda (c) (if (warning? c) 'ignored (raise-continuable c)))
+          (lambda ()
+            (guard (c [(sqlite-error? c) 'sqlite])
+              (sqlite-for-each
+                (lambda (a)
+                  (set! seen (cons a seen))
+                  (when (= a 1) (warning 'scan "odd row")))
+                db "SELECT a FROM t ORDER BY a")
+              'done)))))
+    (check-equal? '(3 2 1) seen)
+    (sqlite-close db)))
+
 (test "the statement cache keeps the most recently used statements and finalizes the rest"
   (let ([db (sqlite-open ":memory:")]
         [big (call-with-string-output-port

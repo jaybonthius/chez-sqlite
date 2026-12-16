@@ -54,6 +54,23 @@
   (check (sqlite-autocommit? db))
   (check-equal? '(3) (values-in-t)))
 
+(test "a warning that reaches the transaction through a guard that does not catch it rolls back"
+  (clear!)
+  (check-equal? 'non-continuable
+    (guard (c [(non-continuable-violation? c) 'non-continuable])
+      (with-exception-handler
+        (lambda (c) (if (warning? c) 'ignored (raise-continuable c)))
+        (lambda ()
+          (guard (c [(sqlite-error? c) 'sqlite])
+            (sqlite-call-with-transaction db
+              (lambda ()
+                (sqlite-execute db "INSERT INTO t VALUES (1)")
+                (warning 'import "row 1 looks odd")
+                (sqlite-execute db "INSERT INTO t VALUES (2)")
+                'thunk-returned)))))))
+  (check (sqlite-autocommit? db))
+  (check-equal? '() (values-in-t)))
+
 (test "a nested transaction is a savepoint: its rollback leaves the outer one open"
   (clear!)
   (sqlite-call-with-transaction db

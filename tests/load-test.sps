@@ -1,12 +1,16 @@
 (import (chezscheme) (test) (sqlite) (support))
 
+(define macos? (memq (machine-type) '(ta6osx tarm64osx a6osx arm64osx)))
+
+(define other-sqlite (if macos? "/usr/lib/libsqlite3.dylib" "libsqlite3.so.0"))
+
 (define system-sqlite-version
-  (begin
-    (load-shared-object
-      (if (memq (machine-type) '(ta6osx tarm64osx a6osx arm64osx))
-          "/usr/lib/libsqlite3.dylib"
-          "libsqlite3.so.0"))
+  (guard (c [#t #f])
+    (load-shared-object other-sqlite)
     (foreign-procedure "sqlite3_libversion" () string)))
+
+(define (skip name)
+  (printf "skipped \"~a\": ~a, another SQLite to load beside this one, is not installed\n" name other-sqlite))
 
 (test "the library is SQLite 3.55.0, built with its fixed options"
   (check-equal? "3.55.0" (sqlite-version))
@@ -22,34 +26,55 @@
     (sqlite-close db)))
 
 (test "another SQLite loaded in the process answers none of the library's calls"
-  (check (string? (system-sqlite-version)))
-  (let ([db (sqlite-open ":memory:")])
-    (check-equal? "3.55.0" (sqlite-value db "SELECT sqlite_version()"))
-    (sqlite-close db)))
+  (if system-sqlite-version
+      (begin
+        (check (string? (system-sqlite-version)))
+        (let ([db (sqlite-open ":memory:")])
+          (check-equal? "3.55.0" (sqlite-value db "SELECT sqlite_version()"))
+          (sqlite-close db)))
+      (skip "another SQLite loaded in the process answers none of the library's calls")))
 
 (define linux? (memq (machine-type) '(ta6le tarm64le a6le arm64le)))
+
+(define (running-scheme)
+  (load-shared-object "libc.so.6")
+  (let ([readlink (foreign-procedure "readlink" (string u8* size_t) ssize_t)]
+        [path (make-bytevector 4096)])
+    (let ([n (readlink "/proc/self/exe" path (bytevector-length path))])
+      (utf8->string (let ([bytes (make-bytevector n)]) (bytevector-copy! path 0 bytes 0 n) bytes)))))
+
+(define (library-directories-argument)
+  (fold-left
+    (lambda (argument d)
+      (string-append argument (if (string=? argument "") "" ":") (car d) "::" (cdr d)))
+    "" (library-directories)))
 
 ;; On Linux a library's calls to its own functions bind to a copy of them
 ;; already in the process's global scope, as a preloaded one is, unless the
 ;; library was linked to bind them to itself.
 (test "a different SQLite preloaded into the process answers none of SQLite's own calls"
-  (when linux?
-    (let ([script (scratch-file "preload.ss")] [output (scratch-file "preload.out")])
-      (call-with-output-file script
-        (lambda (p)
-          (write '(import (chezscheme) (sqlite)) p)
-          (write '(let ([db (sqlite-open ":memory:")])
-                    (sqlite-execute-script db
-                      "CREATE VIRTUAL TABLE f USING fts5(body); INSERT INTO f VALUES ('hello world');")
-                    (printf "~a ~a ~a\n" (sqlite-value db "SELECT sqlite_version()")
-                      (sqlite-value db "SELECT count(*) FROM f WHERE f MATCH 'hello'")
-                      (sqlite-value db "SELECT median(value) FROM json_each('[1,2,3]')"))
-                    (sqlite-close db))
-            p)))
-      (check-equal? 0
-        (system (format "LD_PRELOAD=libsqlite3.so.0 ~a --libdirs '~a' --script ~a > ~a 2>&1"
-                  (getenv "SCHEME") (getenv "LIBDIRS") script output)))
-      (check-equal? "3.55.0 1 2.0" (call-with-input-file output get-line)))))
+  (cond
+    [(not linux?) (void)]
+    [(not system-sqlite-version) (skip "a different SQLite preloaded into the process answers none of SQLite's own calls")]
+    [else
+     (let ([script (scratch-file "preload.ss")] [output (scratch-file "preload.out")]
+           [errors (scratch-file "preload.err")])
+       (call-with-output-file script
+         (lambda (p)
+           (write '(import (chezscheme) (sqlite)) p)
+           (write '(let ([db (sqlite-open ":memory:")])
+                     (sqlite-execute-script db
+                       "CREATE VIRTUAL TABLE f USING fts5(body); INSERT INTO f VALUES ('hello world');")
+                     (printf "~a ~a ~a\n" (sqlite-value db "SELECT sqlite_version()")
+                       (sqlite-value db "SELECT count(*) FROM f WHERE f MATCH 'hello'")
+                       (sqlite-value db "SELECT median(value) FROM json_each('[1,2,3]')"))
+                     (sqlite-close db))
+             p)))
+       (check-equal? 0
+         (system (format "LD_PRELOAD=~a '~a' --libdirs '~a' --script ~a > ~a 2> ~a"
+                   other-sqlite (running-scheme) (library-directories-argument) script output errors)))
+       (check-equal? "3.55.0 1 2.0" (call-with-input-file output get-line))
+       (check-equal? (eof-object) (call-with-input-file errors get-line)))]))
 
 (test "the features built in are there"
   (let ([db (sqlite-open ":memory:")])
