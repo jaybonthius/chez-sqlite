@@ -43,10 +43,11 @@ sqlite: $(SQLITE_LIBRARY) build/gen/sqlite/shared-object.sls build/extension/rot
 
 # configure finds a C compiler and writes the header; the amalgamation is
 # generated with the Tcl interpreter that configure builds, so no Tcl is
-# needed.
+# needed. configure builds that interpreter and its other tools with
+# CC_FOR_BUILD, which is the cc first on PATH unless set, not CC.
 $(SQLITE_BUILD)/sqlite3.c:
 	@mkdir -p $(SQLITE_BUILD)
-	cd $(SQLITE_BUILD) && CC='$(CC)' $(CAP) $(abspath $(SQLITE_SOURCE))/configure --disable-tcl \
+	cd $(SQLITE_BUILD) && CC='$(CC)' CC_FOR_BUILD='$(CC)' $(CAP) $(abspath $(SQLITE_SOURCE))/configure --disable-tcl \
 	  > configure.log 2>&1 || { cat configure.log; exit 1; }
 	env -u MAKEFLAGS -u MAKELEVEL -u MFLAGS $(CAP) $(MAKE) -C $(SQLITE_BUILD) sqlite3.c shell.c \
 	  > $(SQLITE_BUILD)/make.log 2>&1 || { cat $(SQLITE_BUILD)/make.log; exit 1; }
