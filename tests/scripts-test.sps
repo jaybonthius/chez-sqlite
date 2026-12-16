@@ -35,6 +35,17 @@
   (check-equal? 1 (sqlite-value db "SELECT 1;;  ;"))
   (check-raises sqlite-error? (sqlite-prepare db "SELECT 1; SELECT FRM")))
 
+(test "a script of 10,000 statements in a mutable string runs in linear time"
+  (let ([script (call-with-string-output-port
+                  (lambda (p)
+                    (put-string p "CREATE TABLE many(a);\n")
+                    (do ([i 0 (fx+ i 1)]) ((fx= i 10000))
+                      (put-string p (format "INSERT INTO many VALUES (~a);\n" i)))))]
+        [start (now)])
+    (sqlite-execute-script db script)
+    (check (< (milliseconds-since start) 3000))
+    (check-equal? 10000 (sqlite-value db "SELECT count(*) FROM many"))))
+
 (test "SQL text cannot hold NUL, which would end it early"
   (check-raises assertion-violation? (sqlite-execute-script db "SELECT 1;\x0;DROP TABLE t"))
   (check-raises assertion-violation? (sqlite-value db "SELECT 1\x0;")))

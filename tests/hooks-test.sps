@@ -55,8 +55,6 @@
   (check-raises assertion-violation? (sqlite-execute db "INSERT INTO t VALUES (1)"))
   (sqlite-set-update-hook! db (lambda args (sqlite-close db)))
   (check-raises assertion-violation? (sqlite-execute db "INSERT INTO t VALUES (1)"))
-  (sqlite-set-update-hook! db (lambda args (raise 'update)))
-  (check-raises (lambda (c) (eq? c 'update)) (sqlite-execute db "INSERT INTO t VALUES (1)"))
   (sqlite-set-update-hook! db #f)
   (sqlite-set-rollback-hook! db (lambda () (raise 'rollback)))
   (sqlite-begin db)
@@ -64,6 +62,34 @@
   (check (sqlite-autocommit? db))
   (sqlite-set-rollback-hook! db #f)
   (check-equal? 1 (sqlite-value db "SELECT 1")))
+
+(test "an update hook's condition is raised after its statement, whose changes stand"
+  (sqlite-execute db "DELETE FROM t")
+  (let ([calls 0])
+    (sqlite-set-update-hook! db (lambda args (set! calls (+ calls 1)) (raise 'update)))
+    (check-raises (lambda (c) (eq? c 'update)) (sqlite-execute db "INSERT INTO t VALUES (1)"))
+    (check-equal? '(#(1)) (sqlite-rows db "SELECT a FROM t"))
+    (check-raises (lambda (c) (eq? c 'update)) (sqlite-execute db "INSERT INTO t VALUES (2), (3)"))
+    (check-equal? 3 calls)
+    (check-equal? '(#(1) #(2) #(3)) (sqlite-rows db "SELECT a FROM t ORDER BY a"))
+    (check-raises (lambda (c) (eq? c 'update))
+      (sqlite-call-with-transaction db
+        (lambda ()
+          (guard (c [(eq? c 'update) #t]) (sqlite-execute db "INSERT INTO t VALUES (4)"))
+          (sqlite-execute db "INSERT INTO t VALUES (5)"))))
+    (sqlite-set-update-hook! db #f)
+    (check-equal? '(#(1) #(2) #(3)) (sqlite-rows db "SELECT a FROM t ORDER BY a"))
+    (sqlite-execute db "DELETE FROM t")))
+
+(test "closing a connection calls none of its hooks"
+  (let ([d (sqlite-open ":memory:")] [calls 0])
+    (sqlite-execute d "CREATE TABLE t(a)")
+    (sqlite-set-rollback-hook! d (lambda () (set! calls (+ calls 1)) (raise 'rollback)))
+    (sqlite-set-commit-hook! d (lambda () (set! calls (+ calls 1)) #t))
+    (sqlite-begin d)
+    (sqlite-execute d "INSERT INTO t VALUES (1)")
+    (sqlite-close d)
+    (check-equal? 0 calls)))
 
 (test "a hook is a procedure or #f"
   (check-raises assertion-violation? (sqlite-set-commit-hook! db 'hook))

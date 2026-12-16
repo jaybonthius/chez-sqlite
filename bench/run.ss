@@ -27,7 +27,6 @@
       [(char=? (car chars) #\space) (loop (cdr chars) '() (flush))]
       [else (loop (cdr chars) (cons (car chars) word) words)])))
 
-;; A calls line is a label, which may hold spaces, then nanoseconds.
 (define (label-and-number line)
   (let loop ([i (- (string-length line) 1)])
     (if (char=? (string-ref line i) #\space)

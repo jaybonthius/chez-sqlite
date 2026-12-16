@@ -24,7 +24,7 @@
     (lambda (i) (let ([b (sqlite-open-blob db "t" "b" 1)]) (sqlite-blob-read b 0 1000) (sqlite-blob-close b)))
     (lambda (i) (sqlite-open-blob db "t" "b" 1 (sqlite-blob-options read-only)))
     (lambda (i) (let* ([d (sqlite-open ":memory:")] [b (make-sqlite-backup db d)])
-                  (sqlite-backup-step! b -1) (sqlite-backup-finish b) (sqlite-close d)))
+                  (sqlite-backup-step b -1) (sqlite-backup-finish b) (sqlite-close d)))
     (lambda (i) (let ([d (sqlite-open ":memory:")]) (sqlite-prepare d "SELECT 1") (sqlite-close d)))
     (lambda (i) (sqlite-open ":memory:"))))
 

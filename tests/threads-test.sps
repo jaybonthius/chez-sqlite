@@ -3,9 +3,8 @@
 (define long-query
   "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000000) SELECT count(*) FROM c")
 
-;; The longest an allocation in this thread takes while thunk runs in
-;; another; an allocation waits for a collection, which waits for every
-;; running thread.
+;; An allocation waits for a collection, which waits for every running
+;; thread.
 (define (longest-allocation-during thunk)
   (let ([done? #f])
     (let ([wait (spawn (lambda () (let ([r (thunk)]) (set! done? #t) r)))])
@@ -70,6 +69,18 @@
     (sqlite-rollback holder)
     (sqlite-close waiter)
     (sqlite-close holder)))
+
+(test "other threads collect while the last statement of a closed connection is finalized"
+  (let* ([path (scratch-file "threads-zombie.db")] [db (sqlite-open path)])
+    (sqlite-value db "PRAGMA journal_mode = WAL")
+    (sqlite-execute db "PRAGMA wal_autocheckpoint = 0")
+    (sqlite-execute db "CREATE TABLE t(b)")
+    (do ([i 0 (fx+ i 1)]) ((fx= i 64)) (sqlite-execute db "INSERT INTO t VALUES (randomblob(1048576))"))
+    (let ([s (sqlite-prepare db "SELECT 1")])
+      (sqlite-close db)
+      (check (< (longest-allocation-during (lambda () (sqlite-finalize s))) 100)))
+    (check (not (file-exists? (string-append path "-wal"))))
+    (delete-file path)))
 
 (test "statements made in one thread and lost are finalized from another"
   (let ([db (sqlite-open ":memory:")])

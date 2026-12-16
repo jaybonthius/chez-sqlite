@@ -13,6 +13,12 @@ SQLITE_BUILD := build/sqlite
 DARWIN := $(filter Darwin,$(shell uname -s))
 SQLITE_LIBRARY := $(SQLITE_BUILD)/libsqlite3.$(if $(DARWIN),dylib,so)
 SHARED := $(if $(DARWIN),-dynamiclib,-shared)
+comma := ,
+# On Linux a shared library's calls to its own exported functions go
+# through the PLT, where another SQLite already in the process's global
+# scope would answer them; macOS's two-level namespace binds them to the
+# library itself.
+SQLITE_SHARED := $(SHARED) $(if $(DARWIN),,-Wl$(comma)-Bsymbolic)
 SYSTEM_LIBRARIES := -lm $(if $(DARWIN),,-lpthread -ldl)
 # Features as the systems' own builds have them; SQL keeps SQLite's default
 # behaviour. Without memory statistics an allocation takes no global mutex.
@@ -46,7 +52,7 @@ $(SQLITE_BUILD)/sqlite3.c:
 	  > $(SQLITE_BUILD)/make.log 2>&1 || { cat $(SQLITE_BUILD)/make.log; exit 1; }
 
 $(SQLITE_LIBRARY): $(SQLITE_BUILD)/sqlite3.c Makefile
-	$(CAP) $(CC) $(SQLITE_CFLAGS) -fPIC $(SHARED) -o $@ $(SQLITE_BUILD)/sqlite3.c $(SYSTEM_LIBRARIES)
+	$(CAP) $(CC) $(SQLITE_CFLAGS) -fPIC $(SQLITE_SHARED) -o $@ $(SQLITE_BUILD)/sqlite3.c $(SYSTEM_LIBRARIES)
 
 $(SQLITE_BUILD)/sqlite3: $(SQLITE_BUILD)/sqlite3.c Makefile
 	$(CAP) $(CC) $(SQLITE_CFLAGS) -o $@ $(SQLITE_BUILD)/shell.c $(SQLITE_BUILD)/sqlite3.c $(SYSTEM_LIBRARIES)
@@ -56,7 +62,6 @@ build/gen/sqlite/shared-object.sls: $(SQLITE_LIBRARY)
 	printf '(library (sqlite shared-object)\n  (export sqlite-shared-object)\n  (import (chezscheme))\n  (define sqlite-shared-object "%s"))\n' \
 	  '$(abspath $(SQLITE_LIBRARY))' > $@
 
-# A loadable extension from SQLite's own source, for the tests.
 build/extension/rot13.so: $(SQLITE_BUILD)/sqlite3.c
 	@mkdir -p build/extension
 	$(CAP) $(CC) -O2 -fPIC $(SHARED) -I$(SQLITE_BUILD) -o $@ $(SQLITE_SOURCE)/ext/misc/rot13.c
@@ -65,7 +70,7 @@ test: $(TESTS:%=run/%)
 
 $(TESTS:%=run/%): run/%: build
 	@err=$$(mktemp); \
-	$(CAP) $(SCHEME) --libdirs '$(LIBDIRS)' --program ./$(OBJ)/$(*:.sps=.so) 2> $$err; \
+	SCHEME='$(SCHEME)' LIBDIRS='$(LIBDIRS)' $(CAP) $(SCHEME) --libdirs '$(LIBDIRS)' --program ./$(OBJ)/$(*:.sps=.so) 2> $$err; \
 	status=$$?; cat $$err >&2; \
 	if [ $$status -ne 0 ] || [ -s $$err ]; then rm -f $$err; echo "FAIL $*" >&2; exit 1; fi; \
 	rm -f $$err

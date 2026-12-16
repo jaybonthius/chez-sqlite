@@ -1,4 +1,4 @@
-(import (chezscheme) (test) (sqlite))
+(import (chezscheme) (test) (sqlite) (support))
 
 (define system-sqlite-version
   (begin
@@ -26,6 +26,30 @@
   (let ([db (sqlite-open ":memory:")])
     (check-equal? "3.55.0" (sqlite-value db "SELECT sqlite_version()"))
     (sqlite-close db)))
+
+(define linux? (memq (machine-type) '(ta6le tarm64le a6le arm64le)))
+
+;; On Linux a library's calls to its own functions bind to a copy of them
+;; already in the process's global scope, as a preloaded one is, unless the
+;; library was linked to bind them to itself.
+(test "a different SQLite preloaded into the process answers none of SQLite's own calls"
+  (when linux?
+    (let ([script (scratch-file "preload.ss")] [output (scratch-file "preload.out")])
+      (call-with-output-file script
+        (lambda (p)
+          (write '(import (chezscheme) (sqlite)) p)
+          (write '(let ([db (sqlite-open ":memory:")])
+                    (sqlite-execute-script db
+                      "CREATE VIRTUAL TABLE f USING fts5(body); INSERT INTO f VALUES ('hello world');")
+                    (printf "~a ~a ~a\n" (sqlite-value db "SELECT sqlite_version()")
+                      (sqlite-value db "SELECT count(*) FROM f WHERE f MATCH 'hello'")
+                      (sqlite-value db "SELECT median(value) FROM json_each('[1,2,3]')"))
+                    (sqlite-close db))
+            p)))
+      (check-equal? 0
+        (system (format "LD_PRELOAD=libsqlite3.so.0 ~a --libdirs '~a' --script ~a > ~a 2>&1"
+                  (getenv "SCHEME") (getenv "LIBDIRS") script output)))
+      (check-equal? "3.55.0 1 2.0" (call-with-input-file output get-line)))))
 
 (test "the features built in are there"
   (let ([db (sqlite-open ":memory:")])

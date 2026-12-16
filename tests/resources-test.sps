@@ -96,14 +96,48 @@
         0 db "SELECT a FROM t"))
     (sqlite-close db)))
 
-(test "the statement cache keeps the most recently used statements and finalizes the rest"
+(test "temporary statements are released without waiting for a statement the cache lacks"
   (let ([db (sqlite-open ":memory:")])
+    (define (round!)
+      (sqlite-fold (lambda (n a) (+ n (sqlite-value db "SELECT a FROM t"))) 0 db "SELECT a FROM t"))
+    (sqlite-execute-script db "CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+    (do ([i 0 (fx+ i 1)]) ((fx= i 10000)) (round!))
+    (let-values ([(c-before scheme-before) (memory-in-use)])
+      (do ([i 0 (fx+ i 1)]) ((fx= i 100000)) (round!))
+      (let-values ([(c-after scheme-after) (memory-in-use)])
+        (check (< (- scheme-after scheme-before) (* 4 1024 1024)))))
+    (sqlite-close db)))
+
+(test "a serious condition whose handler returns leaves a query's rows going on"
+  (let ([db (sqlite-open ":memory:")] [seen '()])
+    (sqlite-execute-script db "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3);")
+    (with-exception-handler
+      (lambda (c) 'carry-on)
+      (lambda ()
+        (sqlite-for-each
+          (lambda (a)
+            (set! seen (cons a seen))
+            (when (= a 2) (raise-continuable (make-error))))
+          db "SELECT a FROM t ORDER BY a")))
+    (check-equal? '(3 2 1) seen)
+    (sqlite-close db)))
+
+(test "the statement cache keeps the most recently used statements and finalizes the rest"
+  (let ([db (sqlite-open ":memory:")]
+        [big (call-with-string-output-port
+               (lambda (p)
+                 (put-string p "SELECT 0")
+                 (do ([i 0 (fx+ i 1)]) ((fx= i 1000)) (put-string p ", 1"))))])
     (define (statement-memory) (let-values ([(current highest) (sqlite-status db (sqlite-status-name statement-used))]) current))
-    (sqlite-value db "SELECT 0")
-    (let ([one (statement-memory)])
-      (do ([i 1 (fx+ i 1)]) ((fx= i 100)) (sqlite-value db (format "SELECT ~a" i)))
-      (let ([hundred (statement-memory)])
-        (do ([i 100 (fx+ i 1)]) ((fx= i 1000)) (sqlite-value db (format "SELECT ~a" i)))
-        (check (<= (statement-memory) (+ hundred (* 2 one))))))
+    (define (small! i) (sqlite-value db (format "SELECT ~a" i)))
+    (let* ([before (statement-memory)] [big-size (begin (sqlite-value db big) (- (statement-memory) before))])
+      (do ([i 1 (fx+ i 1)]) ((fx= i 100)) (small! i))
+      (let ([full (statement-memory)])
+        (sqlite-value db big)
+        (small! 100)
+        (check (> (statement-memory) (- full (quotient big-size 2))))
+        (do ([i 101 (fx+ i 1)]) ((fx= i 1000)) (small! i))
+        (check (< (statement-memory) (- full (quotient big-size 2))))
+        (check (<= (statement-memory) full))))
     (sqlite-close db)
     (sqlite-close db)))

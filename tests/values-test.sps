@@ -147,7 +147,12 @@
   (check-equal? #f (sqlite-value db "SELECT b FROM t WHERE a = 2")))
 
 (test "one value from a query with no row raises; with a NULL it is #f"
-  (check-raises error? (sqlite-value db "SELECT a FROM t WHERE a > 5"))
+  (let ([c (guard (c [#t c]) (sqlite-value db "SELECT a FROM t WHERE a > 5"))])
+    (check (sqlite-no-row-error? c))
+    (check (error? c))
+    (check-equal? 'sqlite-value (condition-who c))
+    (check-equal? '("SELECT a FROM t WHERE a > 5") (condition-irritants c)))
+  (check-raises sqlite-no-row-error? (sqlite-value db "INSERT INTO t VALUES (9, 'z')"))
   (check-equal? #f (sqlite-value db "SELECT NULL")))
 
 (test "a row is the first of the query's rows"

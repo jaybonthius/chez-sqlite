@@ -1,9 +1,5 @@
 (import (chezscheme) (sqlite))
 
-;; Each case is a line of tab-separated fields: id, kind (query or exec), the
-;; SQL as hex of its UTF-8, then one field per parameter, name/tag/hex. A
-;; result is a line: id, ok and one field per row, its cells type:hex
-;; joined by commas; or id, error, code, kind and the message as hex.
 (define cases-file (car (command-line-arguments)))
 (define out-file (cadr (command-line-arguments)))
 

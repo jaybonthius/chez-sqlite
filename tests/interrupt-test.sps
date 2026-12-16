@@ -49,6 +49,33 @@
     (check-equal? 1 (sqlite-value db "SELECT 1"))
     (sqlite-close db)))
 
+(test "an interrupt made while nothing runs does not end a later wait for a lock"
+  (let* ([source (sqlite-open ":memory:")]
+         [path (scratch-file "interrupt-stale.db")]
+         [destination (sqlite-open path)]
+         [holder (sqlite-open path)])
+    (sqlite-execute-script source "CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+    (sqlite-execute holder "CREATE TABLE u(a)")
+    (sqlite-begin holder (sqlite-transaction-mode immediate))
+    (sqlite-set-busy-timeout! destination 300)
+    (sqlite-interrupt destination)
+    (let ([b (make-sqlite-backup source destination)] [start (now)])
+      (check-raises sqlite-busy-error? (sqlite-backup-step b -1))
+      (check (>= (milliseconds-since start) 250))
+      (check-raises sqlite-busy-error? (sqlite-backup-finish b)))
+    (sqlite-rollback holder)
+    (for-each sqlite-close (list holder destination source))))
+
+(test "an interrupt made while nothing runs ends a checkpoint, as SQLite keeps it until a statement starts"
+  (let* ([path (scratch-file "interrupt-checkpoint.db")] [db (sqlite-open path)])
+    (sqlite-value db "PRAGMA journal_mode = WAL")
+    (sqlite-execute-script db "CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+    (sqlite-interrupt db)
+    (check-raises sqlite-interrupt-error? (sqlite-checkpoint db))
+    (sqlite-value db "SELECT 1")
+    (sqlite-checkpoint db)
+    (sqlite-close db)))
+
 (test "an interrupted write inside a transaction rolls the transaction back"
   (let* ([db (sqlite-open ":memory:")])
     (sqlite-execute db "CREATE TABLE t(a)")

@@ -41,8 +41,15 @@
   (check-raises sqlite-error? (sqlite-open-blob db "t" "b" 2))
   (check-raises sqlite-error? (sqlite-open-blob db "t" "missing" 1))
   (check-raises sqlite-error? (sqlite-open-blob db "nowhere" "b" 1))
-  (check-raises sqlite-error? (sqlite-open-blob db "aux" "t" "b" 1 (sqlite-blob-options)))
+  (check-raises sqlite-error? (sqlite-open-blob db "t" "b" 1 (sqlite-blob-options) "aux"))
   (check-raises assertion-violation? (sqlite-open-blob db "t" "b" 1.5)))
+
+(test "a blob in an attached database is opened by the database's name, given last"
+  (sqlite-execute-script db "ATTACH ':memory:' AS aux; CREATE TABLE aux.t(b); INSERT INTO aux.t VALUES (x'0102');")
+  (let ([b (sqlite-open-blob db "t" "b" 1 (sqlite-blob-options read-only) "aux")])
+    (check-equal? #vu8(1 2) (sqlite-blob-read b 0 2))
+    (sqlite-blob-close b))
+  (sqlite-execute db "DETACH aux"))
 
 (test "a blob of 64 MB is written and read whole"
   (let ([big (make-bytevector (* 64 1024 1024) 7)])

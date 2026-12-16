@@ -39,6 +39,21 @@
       (sqlite-execute db "INSERT INTO t VALUES (2)")))
   (check-equal? '(1 2) (values-in-t)))
 
+(test "a warning that a guard outside catches rolls the transaction back"
+  (clear!)
+  (check-equal? 'caught
+    (guard (c [(warning? c) 'caught])
+      (sqlite-call-with-transaction db
+        (lambda ()
+          (sqlite-execute db "INSERT INTO t VALUES (1)")
+          (warning 'import "row 1 looks odd")
+          (sqlite-execute db "INSERT INTO t VALUES (2)")))))
+  (check (sqlite-autocommit? db))
+  (check-equal? '() (values-in-t))
+  (sqlite-call-with-transaction db (lambda () (sqlite-execute db "INSERT INTO t VALUES (3)")))
+  (check (sqlite-autocommit? db))
+  (check-equal? '(3) (values-in-t)))
+
 (test "a nested transaction is a savepoint: its rollback leaves the outer one open"
   (clear!)
   (sqlite-call-with-transaction db

@@ -3,7 +3,7 @@
     sqlite3-libversion sqlite3-errstr sqlite3-free
 
     sqlite3-open-v2 sqlite3-close-v2 sqlite3-errmsg sqlite3-extended-errcode sqlite3-error-offset
-    sqlite3-interrupt sqlite3-is-interrupted sqlite3-busy-handler
+    sqlite3-interrupt sqlite3-busy-handler
     sqlite3-changes64 sqlite3-total-changes64 sqlite3-last-insert-rowid sqlite3-get-autocommit
     sqlite3-limit sqlite3-db-status64 sqlite3-db-config-int sqlite3-load-extension
     sqlite3-wal-checkpoint-v2 sqlite3-commit-hook sqlite3-rollback-hook sqlite3-update-hook
@@ -69,7 +69,6 @@
   (define sqlite3-extended-errcode (foreign-procedure (sqlite "sqlite3_extended_errcode") (uptr) int))
   (define sqlite3-error-offset (foreign-procedure (sqlite "sqlite3_error_offset") (uptr) int))
   (define sqlite3-interrupt (foreign-procedure (sqlite "sqlite3_interrupt") (uptr) void))
-  (define sqlite3-is-interrupted (foreign-procedure (sqlite "sqlite3_is_interrupted") (uptr) int))
   (define sqlite3-busy-handler
     (foreign-procedure (sqlite "sqlite3_busy_handler") (uptr uptr uptr) int))
   (define sqlite3-changes64 (foreign-procedure (sqlite "sqlite3_changes64") (uptr) integer-64))

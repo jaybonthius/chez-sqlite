@@ -1,6 +1,6 @@
 (library (support)
-  (export scratch-file spawn milliseconds-since now sleep-milliseconds full-collect
-          sqlite-error-with-code? memory-in-use)
+  (export scratch-file spawn finishes-within? interrupt-disable-count milliseconds-since now
+          sleep-milliseconds full-collect sqlite-error-with-code? memory-in-use)
   (import (chezscheme) (sqlite))
 
   (define scratch-directory "build/scratch")
@@ -34,6 +34,31 @@
         (with-mutex m
           (let loop () (unless done? (condition-wait c m) (loop))))
         (if raised (raise (car raised)) value))))
+
+  ;; A thread that never finishes is left behind, so that a test of a hang
+  ;; fails instead of hanging.
+  (define (finishes-within? ms thunk)
+    (let ([m (make-mutex)] [c (make-condition)] [done? #f])
+      (fork-thread
+        (lambda ()
+          (guard (x [#t #f]) (thunk))
+          (with-mutex m
+            (set! done? #t)
+            (condition-broadcast c))))
+      (let ([deadline (add-duration (now) (make-time 'time-duration (* (modulo ms 1000) 1000000) (quotient ms 1000)))])
+        (with-mutex m
+          (let loop ()
+            (cond
+              [done? #t]
+              [(time>=? (now) deadline) #f]
+              [else
+               (condition-wait c m (make-time 'time-duration 10000000 0))
+               (loop)]))))))
+
+  (define (interrupt-disable-count)
+    (let ([count (fx- (disable-interrupts) 1)])
+      (enable-interrupts)
+      count))
 
   (define (now) (current-time 'time-monotonic))
 

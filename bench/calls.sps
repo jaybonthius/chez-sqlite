@@ -47,6 +47,13 @@
 (per-call "sqlite-row, SELECT of 6 columns" m (sqlite-row db "SELECT i, x, s, u, NULL, b FROM t"))
 (per-call "sqlite-prepare and sqlite-finalize, SELECT 1" (quotient m 10)
   (sqlite-finalize (sqlite-prepare db "SELECT 1")))
+(let ([texts (make-vector (quotient m 25))] [next 0])
+  (do ([i 0 (fx+ i 1)]) ((fx= i (vector-length texts)))
+    (vector-set! texts i (format "SELECT ~a" i)))
+  (per-call "sqlite-value, SELECT of a constant not in the cache" (vector-length texts)
+    (let ([text (vector-ref texts next)])
+      (set! next (fx+ next 1))
+      (sqlite-value db text))))
 (per-call "a Scheme function called from SQL, per row" (quotient m 1000) 1000
   (sqlite-value db "SELECT sum(identity(x)) FROM r"))
 (per-call "the same query calling SQL's abs, per row" (quotient m 1000) 1000
