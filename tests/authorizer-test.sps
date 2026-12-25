@@ -327,3 +327,29 @@
       (sqlite-finalize s))
     (check-equal? 0 calls)
     (check-raises assertion-violation? (sqlite-set-authorizer! db #f))))
+
+(test "a denial inside SQL that SQLite writes itself leaves the connection usable"
+  (let ([db (open-schema)])
+    (sqlite-set-authorizer! db (deny 'function))
+    (for-each
+      (lambda (sql)
+        (let ([c (guard (c [#t c]) (sqlite-execute db sql))])
+          (check (sqlite-error? c))
+          (check (not (sqlite-error-offset c)))))
+      '("ALTER TABLE log ADD COLUMN n" "ALTER TABLE log RENAME COLUMN m TO n"))
+    (check-equal? 0 (interrupt-disable-count))
+    (check (finishes-within? 2000 (lambda () (sqlite-autocommit? db))))
+    (sqlite-set-authorizer! db #f)
+    (sqlite-close db)))
+
+(test "a denied function or column is named by SQLite's message"
+  (let ([db (open-schema)])
+    (define (failure sql)
+      (guard (c [(sqlite-error? c)
+                 (list (sqlite-error-code c) (condition-message c) (sqlite-error-offset c))])
+        (sqlite-value db sql)))
+    (sqlite-set-authorizer! db (deny 'function))
+    (check-equal? '(1 "not authorized to use function: abs" 10) (failure "SELECT 1, abs(1)"))
+    (sqlite-set-authorizer! db (deny 'read))
+    (check-equal? '(23 "access to a.x is prohibited" #f) (failure "SELECT x FROM a"))
+    (sqlite-close db)))

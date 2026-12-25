@@ -73,6 +73,7 @@
   (define SQLITE_DELETE 9)
   (define SQLITE_INSERT 18)
   (define SQLITE_UPDATE 23)
+
   (define authorizer-actions
     '#(#f create-index create-table create-temp-index create-temp-table create-temp-trigger
        create-temp-view create-trigger create-view delete drop-index drop-table drop-temp-index
@@ -563,9 +564,10 @@
   ;; A connection's statements, blobs and backups that are still open keep
   ;; it as a zombie until each is released (sqlite3_close_v2). Its hooks
   ;; and authorizer are removed first, as the close that releases the last
-  ;; of them runs where no caller can receive their conditions. The interrupt lock is
-  ;; held only with interrupts disabled and for no more than a few plain
-  ;; instructions, so waiting for it here cannot keep a collection waiting.
+  ;; of them runs where no caller can receive their conditions. The
+  ;; interrupt lock is held only with interrupts disabled and for no more
+  ;; than a few plain instructions, so waiting for it here cannot keep a
+  ;; collection waiting.
   (define (close! connection)
     (when (open? connection)
       (let ([backup (connection-backup connection)])
@@ -759,10 +761,14 @@
              (values (bytevector-u64-native-ref out 0)
                      (fx- (bytevector-u64-native-ref tail 0) base))]
             [else
+             ;; An error in SQL that SQLite writes itself, as ALTER TABLE
+             ;; does, gives an offset into that text, which can be past the
+             ;; end of this one.
              (let ([offset (sqlite3-error-offset address)])
                (values
                  (sqlite-failure who connection code (list sql)
-                   (and (fx>= offset 0) (byte-offset->index text (fx+ start offset))))
+                   (and (fx< -1 offset (fx- (bytevector-length text) start))
+                        (byte-offset->index text (fx+ start offset))))
                  0))])))))
 
   ;; The statement keeps its own copy of the SQL text, which the caller may
@@ -1660,8 +1666,9 @@
   (define (c-string-or-false address)
     (and (not (eqv? address 0)) (c-string->string address)))
 
-  ;; Setting an authorizer expires every prepared statement, so one cached
-  ;; or prepared earlier is asked about when it next starts.
+  ;; The statement cache needs no clearing here: SQLite expires every
+  ;; prepared statement when an authorizer is set, so one cached or
+  ;; prepared earlier is asked about when it next starts.
   (define (sqlite-set-authorizer! connection proc)
     (define who 'sqlite-set-authorizer!)
     (set-hook! who connection 'authorizer proc

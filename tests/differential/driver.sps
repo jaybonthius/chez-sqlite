@@ -65,10 +65,44 @@
 
 (define db (sqlite-open ":memory:"))
 
+(define actions '())
+
+(define (action-field v)
+  (cond
+    [(not v) "-"]
+    ;; VACUUM names its temporary database at random.
+    [(and (> (string-length v) 7) (string=? (substring v 0 7) "vacuum_")) (action-field "vacuum")]
+    [else (string-append "=" (bytevector->hex (string->utf8 v)))]))
+
+;; A rule is deny or ignore, an action and as many of its arguments as the
+;; rule names.
+(define (rule-matches? rule action arguments)
+  (and (string=? (cadr rule) (symbol->string action))
+       (let loop ([wanted (cddr rule)] [arguments arguments])
+         (or (null? wanted)
+             (and (equal? (car wanted) (car arguments))
+                  (loop (cdr wanted) (cdr arguments)))))))
+
+(define (authorizer rules)
+  (lambda (action . arguments)
+    (set! actions
+      (cons (fold-left (lambda (line v) (string-append line ":" (action-field v)))
+              (string-append "!" (symbol->string action)) arguments)
+        actions))
+    (let ([rule (find (lambda (rule) (rule-matches? rule action arguments)) rules)])
+      (cond
+        [(not rule) #t]
+        [(string=? (car rule) "deny") #f]
+        [else 'ignore]))))
+
 (define (run fields)
   (let* ([id (car fields)]
          [sql (text (hex->bytevector (caddr fields)))]
+         [kind (split (cadr fields) #\|)]
          [arguments (map parameter (cdddr fields))])
+    (set! actions '())
+    (when (string=? (car kind) "authorize")
+      (sqlite-set-authorizer! db (authorizer (map (lambda (rule) (split rule #\:)) (cdr kind)))))
     (guard (c [(sqlite-error? c)
                (format "~a\terror\t~a\tsqlite\t~a" id (sqlite-error-code c) (message c))]
               [(sqlite-decoding-error? c) (format "~a\terror\t-\tdecoding\t~a" id (message c))]
@@ -77,6 +111,9 @@
         (fold-left (lambda (line row) (string-append line "\t" (row->field row)))
           (format "~a\tok" id) rows)))))
 
+(define (with-actions line)
+  (fold-left (lambda (line action) (string-append line "\t" action)) line (reverse actions)))
+
 (call-with-output-file out-file
   (lambda (out)
     (call-with-input-file cases-file
@@ -84,7 +121,7 @@
         (let loop ()
           (let ([line (get-line in)])
             (unless (eof-object? line)
-              (put-string out (run (split line #\tab)))
+              (put-string out (with-actions (run (split line #\tab))))
               (newline out)
               (loop))))))))
 

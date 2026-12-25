@@ -199,6 +199,91 @@ def cases():
     return out
 
 
+AUTHORIZER_SETUP = [
+    "PRAGMA foreign_keys = on",
+    "CREATE TABLE p(id INTEGER PRIMARY KEY, x, y)",
+    "CREATE TABLE k(id INTEGER PRIMARY KEY, p REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, x)",
+    "CREATE TABLE g(id INTEGER PRIMARY KEY, k REFERENCES k ON DELETE CASCADE, x)",
+    "CREATE TABLE n(id INTEGER PRIMARY KEY, p REFERENCES p ON DELETE SET NULL, x)",
+    "CREATE TABLE l(id INTEGER PRIMARY KEY, x)",
+    "CREATE VIEW w AS SELECT p.id, p.x, k.id AS y FROM p JOIN k ON k.p = p.id",
+    "CREATE TRIGGER pi AFTER INSERT ON p BEGIN INSERT INTO l(x) VALUES (new.x); END",
+    "CREATE TRIGGER pu AFTER UPDATE OF x ON p BEGIN DELETE FROM l WHERE x = old.x; END",
+    "CREATE TRIGGER wi INSTEAD OF INSERT ON w BEGIN INSERT INTO p(x) VALUES (new.x); END",
+]
+
+# The actions SQLite documents, by the names Python gives their codes.
+ACTIONS = ["create-index", "create-table", "create-temp-index", "create-temp-table", "create-temp-trigger",
+           "create-temp-view", "create-trigger", "create-view", "delete", "drop-index", "drop-table",
+           "drop-temp-index", "drop-temp-table", "drop-temp-trigger", "drop-temp-view", "drop-trigger",
+           "drop-view", "insert", "pragma", "read", "select", "transaction", "update", "attach", "detach",
+           "alter-table", "reindex", "analyze", "create-vtable", "drop-vtable", "function", "savepoint",
+           "recursive"]
+
+
+def authorized_statement(rng):
+    table = rng.choice("pkgnl")
+    column = rng.choice(["id", "x", "p" if table in "kn" else "k" if table == "g" else "x"])
+    value = rng.choice(["1", "2", "3", "NULL", "'a'"])
+    number = rng.randint(1, 4)
+    where = rng.choice(["", " WHERE id = %d" % number, " WHERE x = %s" % value])
+    return rng.choice([
+        "SELECT * FROM %s%s" % (table, where),
+        "SELECT count(*) FROM %s" % table,
+        "SELECT %s FROM %s ORDER BY id" % (column, table),
+        "SELECT * FROM w",
+        "SELECT p.x, abs(k.x) FROM p LEFT JOIN k ON k.p = p.id WHERE p.id IN (SELECT p FROM n)",
+        "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 3) SELECT i FROM r",
+        "INSERT INTO %s(id) VALUES (%d)" % (table, number),
+        "INSERT OR REPLACE INTO %s(id, x) VALUES (%d, %s)" % (table, number, value),
+        "INSERT INTO %s(id, x) VALUES (%d, %s) ON CONFLICT(id) DO UPDATE SET x = excluded.x" % (table, number, value),
+        "INSERT INTO w(x) VALUES (%s)" % value,
+        "UPDATE %s SET %s = %s%s" % (table, column, value, where),
+        "UPDATE p SET id = id + 10%s" % where,
+        "DELETE FROM %s%s" % (table, where),
+        "DELETE FROM p",
+        "CREATE TABLE extra(a REFERENCES %s)" % table,
+        "DROP TABLE extra",
+        "CREATE TEMP TABLE scratch(a)",
+        "DROP TABLE temp.scratch",
+        "CREATE INDEX i%s ON %s(x)" % (table, table),
+        "DROP INDEX i%s" % table,
+        "CREATE VIEW v2 AS SELECT x FROM %s" % table,
+        "DROP VIEW v2",
+        "CREATE TEMP TRIGGER t2 AFTER DELETE ON %s BEGIN DELETE FROM l; END" % table,
+        "DROP TRIGGER t2",
+        "ALTER TABLE %s ADD COLUMN more%d" % (table, number),
+        "ALTER TABLE %s RENAME COLUMN more%d TO other%d" % (table, number, number),
+        "ALTER TABLE %s DROP COLUMN other%d" % (table, number),
+        "PRAGMA table_info(%s)" % table,
+        "ATTACH ':memory:' AS m%d" % number,
+        "DETACH m%d" % number,
+        "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT s", "RELEASE s", "ROLLBACK TO s",
+        "ANALYZE", "REINDEX", "VACUUM",
+    ])
+
+
+def authorizer_cases():
+    rng = random.Random(SEED)
+    out = []
+
+    def add(sql, rules=()):
+        out.append(dict(id="a%d" % len(out), kind="|".join(["authorize"] + list(rules)), sql=sql, parameters=[]))
+
+    for sql in AUTHORIZER_SETUP:
+        add(sql)
+    for _ in range(3000):
+        rules = []
+        if rng.random() < 0.15:
+            rules = ["deny:" + rng.choice(["read", "insert", "delete", "update", "drop-table", "attach",
+                                           "function", "transaction", "pragma", "select"])]
+        elif rng.random() < 0.1:
+            rules = ["ignore:%s:%s:%s" % (rng.choice(["read", "update"]), rng.choice("pkgnl"),
+                                         rng.choice(["x", "p", "id"]))]
+        add(authorized_statement(rng), rules)
+    return out
+
+
 def run_binding(case_list):
     path_in = os.path.join(OUT, "cases.txt")
     path_out = os.path.join(OUT, "binding.txt")
@@ -221,15 +306,39 @@ def run_binding(case_list):
     return results
 
 
+# An action is written as a field starting "!", after the result's own.
 def parse_result(fields):
+    actions = tuple(f for f in fields if f.startswith("!"))
+    fields = [f for f in fields if not f.startswith("!")]
     if fields[0] == "ok":
-        return ("ok", [tuple(row.split(",")) if row else () for row in fields[1:]])
+        return ("ok", [tuple(row.split(",")) if row else () for row in fields[1:]], actions)
     code = None if fields[1] == "-" else int(fields[1])
-    return ("error", code, fields[2], bytes.fromhex(fields[3]).decode("utf-8", "replace"))
+    return ("error", code, fields[2], bytes.fromhex(fields[3]).decode("utf-8", "replace"), actions)
 
 
 # Python's module runs in a child process so that LD_LIBRARY_PATH can give
 # it this build of SQLite; it is compared only when it runs the same version.
+
+def recording_authorizer(rules, actions):
+    names = {getattr(sqlite3, "SQLITE_" + n.upper().replace("-", "_")): n for n in ACTIONS}
+
+    def field(s):
+        if s is None:
+            return "-"
+        # VACUUM names its temporary database at random.
+        return "=" + hexs(re.sub(r"^vacuum_[0-9a-f]+$", "vacuum", s).encode())
+
+    def authorize(code, *arguments):
+        name = names[code]
+        actions.append("!" + ":".join([name] + [field(a) for a in arguments]))
+        for rule in rules:
+            verdict, *match = rule.split(":")
+            if match[0] == name and list(arguments[:len(match) - 1]) == match[1:]:
+                return sqlite3.SQLITE_DENY if verdict == "deny" else sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    return authorize
+
 
 def python_side(cases_path, out_path):
     con = sqlite3.connect(":memory:", isolation_level=None)
@@ -244,19 +353,24 @@ def python_side(cases_path, out_path):
                 value = {"i": lambda: int(raw.decode()), "r": lambda: struct.unpack(">d", raw)[0],
                          "t": lambda: raw.decode(), "b": lambda: raw, "n": lambda: None}[tag]()
                 parameters[name[1:]] = value
+            kind, *rules = fields[1].split("|")
+            actions = []
+            if kind == "authorize":
+                con.set_authorizer(recording_authorizer(rules, actions))
             try:
                 rows = con.execute(sql, parameters).fetchall()
-                out.write("\t".join([fields[0], "ok"] + [",".join(cell(v) for v in row) for row in rows]) + "\n")
+                result = [fields[0], "ok"] + [",".join(cell(v) for v in row) for row in rows]
             except sqlite3.Error as e:
                 message = str(e)
                 if message.startswith("Could not decode to UTF-8"):
-                    out.write("%s\terror\t-\tdecoding\t\n" % fields[0])
+                    result = [fields[0], "error", "-", "decoding", ""]
                 else:
                     code = getattr(e, "sqlite_errorcode", None)
-                    out.write("%s\terror\t%s\tsqlite\t%s\n" % (fields[0], "-" if code is None else code,
-                                                               hexs(message.encode())))
+                    result = [fields[0], "error", "-" if code is None else str(code), "sqlite",
+                              hexs(message.encode())]
             except (OverflowError, ValueError) as e:
-                out.write("%s\terror\t-\tother\t%s\n" % (fields[0], hexs(str(e).encode())))
+                result = [fields[0], "error", "-", "other", hexs(str(e).encode())]
+            out.write("\t".join(result + actions) + "\n")
 
 
 def run_python(case_list):
@@ -336,12 +450,12 @@ def run_program(case_list):
     for line in run.stdout.decode("utf-8", "replace").split("\n"):
         if line.startswith("@@"):
             current = line[2:]
-            results[current] = ("ok", [])
+            results[current] = ("ok", [], ())
         elif line and current is not None:
             fields = line.split("|")
             results[current][1].append(tuple("%s:%s" % (fields[i], fields[i + 1]) for i in range(0, len(fields), 2)))
     for id, message in errors.items():
-        results[id] = ("error", None, "sqlite", message)
+        results[id] = ("error", None, "sqlite", message, ())
     return results
 
 
@@ -354,6 +468,8 @@ def valid_utf8(hex_payload):
 
 
 def same(binding, other, codes):
+    if binding[-1] != other[-1]:
+        return False
     if binding[0] == "ok" and other[0] == "ok":
         return binding[1] == other[1]
     if binding[0] == "error" and binding[2] == "decoding":
@@ -398,15 +514,18 @@ def main():
         shutil.rmtree(OUT)
     os.makedirs(OUT)
     case_list = cases()
-    binding = run_binding(case_list)
-    summary(case_list, binding)
+    authorized = authorizer_cases()
+    binding = run_binding(case_list + authorized)
+    summary(case_list + authorized, binding)
     failures = compare("sqlite3 program", case_list, binding, run_program(case_list), False)
-    version, python = run_python(case_list)
+    version, python = run_python(case_list + authorized)
     ours = subprocess.run([os.environ["SQLITE3"], "-batch", ":memory:", "SELECT sqlite_version()"],
                           capture_output=True, text=True, check=True).stdout.strip()
     if version == ours:
-        failures += compare("Python %s, SQLite %s" % (sys.version.split()[0], version), case_list, binding,
-                            python, True)
+        failures += compare("Python %s, SQLite %s" % (sys.version.split()[0], version), case_list + authorized,
+                            binding, python, True)
+        print("authorizer: %d statements, %d actions compared with Python's" %
+              (len(authorized), sum(len(binding[c["id"]][-1]) for c in authorized)))
     else:
         print("Python's sqlite3 runs SQLite %s, not %s; not compared" % (version, ours))
     sys.exit(1 if failures else 0)
