@@ -80,6 +80,23 @@
         (sqlite-finalize s)))
     (list #vu8(#xff) #vu8(97 #xc0 #x80) #vu8(#xed #xa0 #x80) #vu8(#xf4 #x90 #x80 #x80) #vu8(#xe2 #x82))))
 
+(test "text that is not UTF-8 is taken as bytes, and its row and the rows after it are read"
+  (sqlite-execute-script db
+    "CREATE TABLE page(id INTEGER PRIMARY KEY, t TEXT, n);
+     INSERT INTO page VALUES (1, 'a', 10), (2, CAST(x'62ff00' AS TEXT), 20), (3, 'c', 30)")
+  (let ([s (sqlite-prepare db "SELECT id, t, n FROM page ORDER BY id")])
+    (define (value i)
+      (guard (c [(sqlite-decoding-error? c) (cons 'bytes (sqlite-column-blob s i))])
+        (sqlite-column-ref s i)))
+    (define (row)
+      (let* ([id (value 0)] [t (value 1)] [n (value 2)])
+        (list id t n)))
+    (let loop ([rows '()])
+      (if (sqlite-step s)
+          (loop (cons (row) rows))
+          (check-equal? '((1 "a" 10) (2 (bytes . #vu8(#x62 #xff 0)) 20) (3 "c" 30)) (reverse rows))))
+    (sqlite-finalize s)))
+
 (test "the empty string, NULL and the empty blob stay apart"
   (check-equal? "" (round-trip ""))
   (check-equal? "text" (sql-type ""))

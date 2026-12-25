@@ -7,6 +7,7 @@
     sqlite3-changes64 sqlite3-total-changes64 sqlite3-last-insert-rowid sqlite3-get-autocommit
     sqlite3-limit sqlite3-db-status64 sqlite3-db-config-int sqlite3-load-extension
     sqlite3-wal-checkpoint-v2 sqlite3-commit-hook sqlite3-rollback-hook sqlite3-update-hook
+    sqlite3-set-authorizer
 
     sqlite3-prepare-v3 sqlite3-finalize sqlite3-finalize-halted sqlite3-reset sqlite3-reset-halted
     sqlite3-clear-bindings sqlite3-step
@@ -90,6 +91,8 @@
   (define sqlite3-rollback-hook
     (foreign-procedure (sqlite "sqlite3_rollback_hook") (uptr uptr uptr) uptr))
   (define sqlite3-update-hook (foreign-procedure (sqlite "sqlite3_update_hook") (uptr uptr uptr) uptr))
+  (define sqlite3-set-authorizer
+    (foreign-procedure (sqlite "sqlite3_set_authorizer") (uptr uptr uptr) int))
 
   (define sqlite3-prepare-v3
     (foreign-procedure __collect_safe (sqlite "sqlite3_prepare_v3") (uptr uptr int unsigned-int u8* u8*)

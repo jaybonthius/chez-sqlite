@@ -96,3 +96,14 @@
   (check-raises assertion-violation? (sqlite-set-update-hook! db "hook")))
 
 (sqlite-close db)
+
+(test "a commit hook's condition reaches the call that finalizes an unfinished write"
+  (let ([d (sqlite-open ":memory:")])
+    (sqlite-execute d "CREATE TABLE t(a)")
+    (let ([s (sqlite-prepare d "INSERT INTO t VALUES (1), (2) RETURNING a")])
+      (check (sqlite-step s))
+      (sqlite-set-commit-hook! d (lambda () (raise 'no-commit)))
+      (check-raises (lambda (c) (eq? c 'no-commit)) (sqlite-finalize s))
+      (sqlite-set-commit-hook! d #f)
+      (check-equal? 0 (sqlite-value d "SELECT count(*) FROM t")))
+    (sqlite-close d)))

@@ -39,7 +39,7 @@ deps:
 build: sqlite
 	$(CAP) $(SCHEME) -q --libdirs '$(DEPENDENCIES)' --script build.ss $(LEVEL) $(OBJ)
 
-sqlite: $(SQLITE_LIBRARY) build/gen/sqlite/shared-object.sls build/extension/rot13.so
+sqlite: $(SQLITE_LIBRARY) build/gen/sqlite/shared-object.sls build/extension/rot13.so build/extension/startup.so
 
 # configure finds a C compiler and writes the header; the amalgamation is
 # generated with the Tcl interpreter that configure builds, so no Tcl is
@@ -66,6 +66,10 @@ build/gen/sqlite/shared-object.sls: $(SQLITE_LIBRARY)
 build/extension/rot13.so: $(SQLITE_BUILD)/sqlite3.c
 	@mkdir -p build/extension
 	$(CAP) $(CC) -O2 -fPIC $(SHARED) -I$(SQLITE_BUILD) -o $@ $(SQLITE_SOURCE)/ext/misc/rot13.c
+
+build/extension/startup.so: tests/extension/startup.c $(SQLITE_BUILD)/sqlite3.c
+	@mkdir -p build/extension
+	$(CAP) $(CC) -O2 -fPIC $(SHARED) -I$(SQLITE_BUILD) -o $@ $<
 
 test: $(TESTS:%=run/%)
 
