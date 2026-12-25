@@ -26,3 +26,16 @@
     (check-raises sqlite-error? (sqlite-load-extension db "build/extension/missing.so"))
     (check-raises assertion-violation? (sqlite-load-extension db 'rot13))
     (sqlite-close db)))
+
+(test "a condition raised while an extension starts reaches the load, not a later call"
+  (let ([db (sqlite-open ":memory:")]
+        [stop? (lambda (c) (eq? c 'stop))])
+    (sqlite-enable-load-extension! db)
+    (sqlite-set-authorizer! db (lambda (action . rest) (if (eq? action 'create-table) (raise 'stop) #t)))
+    (check-raises stop? (sqlite-load-extension db "build/extension/startup.so"))
+    (check-equal? 1 (sqlite-value db "SELECT 1"))
+    (sqlite-set-authorizer! db #f)
+    (sqlite-set-commit-hook! db (lambda () (raise 'stop)))
+    (check-raises stop? (sqlite-load-extension db "build/extension/startup.so"))
+    (check-equal? 1 (sqlite-value db "SELECT 1"))
+    (sqlite-close db)))

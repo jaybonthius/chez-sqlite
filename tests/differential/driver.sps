@@ -74,8 +74,6 @@
     [(and (> (string-length v) 7) (string=? (substring v 0 7) "vacuum_")) (action-field "vacuum")]
     [else (string-append "=" (bytevector->hex (string->utf8 v)))]))
 
-;; A rule is deny or ignore, an action and as many of its arguments as the
-;; rule names.
 (define (rule-matches? rule action arguments)
   (and (string=? (cadr rule) (symbol->string action))
        (let loop ([wanted (cddr rule)] [arguments arguments])

@@ -353,3 +353,125 @@
     (sqlite-set-authorizer! db (deny 'read))
     (check-equal? '(23 "access to a.x is prohibited" #f) (failure "SELECT x FROM a"))
     (sqlite-close db)))
+
+(define (open-with-trigger)
+  (let ([db (sqlite-open ":memory:")])
+    (sqlite-execute-script db
+      "CREATE TABLE a(id INTEGER PRIMARY KEY);
+       CREATE TABLE b(id INTEGER PRIMARY KEY, data);
+       CREATE TABLE log(m);
+       CREATE TRIGGER logged AFTER DELETE ON a WHEN old.id > 0 BEGIN
+         INSERT INTO log VALUES (old.id); INSERT INTO log VALUES (old.id + 1); INSERT INTO log VALUES (old.id + 2);
+       END;
+       INSERT INTO b VALUES (1, x'00')")
+    db))
+
+;; Ending the write that holds the transaction commits it, which the hook
+;; turns into a rollback of the new table, so SQLite reads its schema again
+;; and frees the triggers it had.
+(define (undo-schema-at-commit db)
+  (sqlite-execute db "CREATE TABLE z(c)")
+  (sqlite-set-commit-hook! db (lambda () #f)))
+
+(define (leave-unfinished db)
+  (let ([s (sqlite-prepare db "INSERT INTO b(data) VALUES (1), (2), (3) RETURNING id")])
+    (sqlite-step s)
+    (undo-schema-at-commit db)
+    s))
+
+(define (in-trigger use)
+  (let ([used? #f])
+    (lambda (action first second database source)
+      (when (and source (not used?))
+        (set! used? #t)
+        (use))
+      #t)))
+
+(define (tables-named db name)
+  (sqlite-value db "SELECT count(*) FROM sqlite_schema WHERE name = ?" name))
+
+(test "the authorizer cannot finalize a statement of its connection"
+  (let* ([db (open-with-trigger)]
+         [s (leave-unfinished db)])
+    (sqlite-set-authorizer! db (in-trigger (lambda () (sqlite-finalize s))))
+    (check-raises assertion-violation? (sqlite-prepare db "DELETE FROM a"))
+    (sqlite-set-authorizer! db #f)
+    (sqlite-finalize s)
+    (check-equal? 0 (tables-named db "z"))
+    (sqlite-close db)))
+
+(test "the authorizer cannot close a blob of its connection"
+  (let* ([db (open-with-trigger)]
+         [blob (sqlite-open-blob db "b" "data" 1)])
+    (undo-schema-at-commit db)
+    (sqlite-set-authorizer! db (in-trigger (lambda () (sqlite-blob-close blob))))
+    (check-raises assertion-violation? (sqlite-prepare db "DELETE FROM a"))
+    (sqlite-set-authorizer! db #f)
+    (check-raises sqlite-constraint-error? (sqlite-blob-close blob))
+    (check-equal? 0 (tables-named db "z"))
+    (sqlite-close db)))
+
+(test "a statement lost while the authorizer runs is released only afterwards"
+  (let ([db (open-with-trigger)] [other (sqlite-open ":memory:")])
+    (leave-unfinished db)
+    (sqlite-set-authorizer! db
+      (in-trigger (lambda () (full-collect) (sqlite-finalize (sqlite-prepare other "SELECT 1")))))
+    (sqlite-finalize (sqlite-prepare db "DELETE FROM a"))
+    (sqlite-set-authorizer! db #f)
+    (check-equal? 1 (tables-named db "z"))
+    (full-collect)
+    (sqlite-finalize (sqlite-prepare db "SELECT 1"))
+    (check-equal? 0 (tables-named db "z"))
+    (sqlite-close db)
+    (sqlite-close other)))
+
+(test "releasing lost statements does not drop what the authorizer raised"
+  (let ([db (open-with-trigger)] [other (sqlite-open ":memory:")] [raised? #f])
+    (leave-unfinished db)
+    (sqlite-set-authorizer! db
+      (lambda (action . rest)
+        (cond
+          [(and (not raised?) (eq? action 'read))
+           (set! raised? #t)
+           (raise 'stop)]
+          [raised? (full-collect) (sqlite-finalize (sqlite-prepare other "SELECT 1")) #t]
+          [else #t])))
+    (check-raises (lambda (c) (eq? c 'stop))
+      (sqlite-prepare db "UPDATE b SET data = id + id WHERE id = 1"))
+    (sqlite-set-authorizer! db #f)
+    (sqlite-close db)
+    (sqlite-close other)))
+
+(test "the authorizer of a backup's source cannot step, finish or close the backup"
+  (let* ([db (open-schema)]
+         [copy (sqlite-open ":memory:")]
+         [backup (make-sqlite-backup db copy)])
+    (for-each
+      (lambda (use)
+        (sqlite-set-authorizer! db (lambda action (use) #t))
+        (check-raises assertion-violation? (sqlite-value db "SELECT x FROM a")))
+      (list
+        (lambda () (sqlite-backup-step backup 1))
+        (lambda () (sqlite-backup-finish backup))
+        (lambda () (sqlite-close copy))))
+    (sqlite-set-authorizer! db #f)
+    (check (sqlite-backup-step backup -1))
+    (sqlite-backup-finish backup)
+    (check-equal? "one" (sqlite-value copy "SELECT x FROM a"))
+    (sqlite-close db)
+    (sqlite-close copy)))
+
+(test "only #f refuses: an ignored delete, table or BEGIN goes on"
+  (let ([db (open-schema)])
+    (define (ignore name)
+      (sqlite-set-authorizer! db (lambda (action . rest) (if (eq? action name) 'ignore #t))))
+    (ignore 'delete)
+    (sqlite-execute db "DELETE FROM log")
+    (check-equal? 0 (sqlite-value db "SELECT count(*) FROM log"))
+    (ignore 'create-vtable)
+    (sqlite-execute db "CREATE VIRTUAL TABLE f USING fts5(x)")
+    (check-equal? 1 (tables-named db "f"))
+    (ignore 'transaction)
+    (sqlite-begin db)
+    (check (sqlite-autocommit? db))
+    (sqlite-close db)))

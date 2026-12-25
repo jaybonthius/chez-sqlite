@@ -399,12 +399,17 @@
 
   (define (open? connection) (not (eqv? 0 (sqlite-connection-address connection))))
 
+  (define (in-hook? connection) (fx> (sqlite-connection-hook-depth connection) 0))
+
+  (define (hook-problem who connection)
+    (and (in-hook? connection)
+         (violation who "a connection cannot be used by its own hooks, collations and authorizer"
+           connection)))
+
   (define (connection-problem who connection)
     (cond
       [(not (open? connection)) (violation who "connection is closed" connection)]
-      [(fx> (sqlite-connection-hook-depth connection) 0)
-       (violation who "a connection cannot be used by its own hooks, collations and authorizer"
-         connection)]
+      [(hook-problem who connection)]
       [(connection-backup connection)
        (violation who "connection is the destination of an unfinished backup" connection)]
       [else #f]))
@@ -506,13 +511,16 @@
               [else (for-each lost held)])))
         (mutex-release lost-mutex))))
 
+  ;; A lock this thread holds is taken again, so the lock alone would let a
+  ;; handle be released from inside its own connection's hook or
+  ;; authorizer, where ending a statement can free what SQLite is reading.
   (define (try-locking connections thunk)
     (let ([locks (map sqlite-connection-lock connections)])
       (and (try-locks locks)
-           (begin
-             (thunk)
+           (let ([idle? (not (exists in-hook? connections))])
+             (when idle? (thunk))
              (for-each mutex-release locks)
-             #t))))
+             idle?))))
 
   (define (release-lost-object! x)
     (cond
@@ -652,7 +660,7 @@
                              [(not (equal? connections (connections-to-close connection))) #f]
                              [(not (open? connection)) (void)]
                              [(or (fx> (sqlite-connection-calls connection) 0)
-                                  (fx> (sqlite-connection-hook-depth connection) 0))
+                                  (exists in-hook? connections))
                               (violation who "a connection cannot be closed by a procedure it called"
                                 connection)]
                              [else (close! connection) (void)])))])
@@ -819,9 +827,14 @@
     (check-statement who s)
     (deliver
       (with-connection (sqlite-statement-connection s)
-        (if (eq? (sqlite-statement-state s) 'running)
-            (violation who "statement is running and cannot be finalized from a procedure it called" s)
-            (finalize! s)))))
+        (let ([connection (sqlite-statement-connection s)])
+          (cond
+            [(hook-problem who connection)]
+            [(eq? (sqlite-statement-state s) 'running)
+             (violation who "statement is running and cannot be finalized from a procedure it called" s)]
+            [else
+             (finalize! s)
+             (take-failure! connection)])))))
 
   (define statement-cache-size 100)
 
@@ -1739,6 +1752,8 @@
         (lambda ()
           (let ([source (sqlite-backup-source backup)] [destination (sqlite-backup-destination backup)])
             (cond
+              [(hook-problem who source)]
+              [(hook-problem who destination)]
               [(eqv? 0 (sqlite-backup-address backup)) (violation who "backup is finished" backup)]
               [(not (open? source)) (violation who "connection is closed" source)]
               [(not (open? destination)) (violation who "connection is closed" destination)]
@@ -1775,14 +1790,17 @@
       (with-backup backup
         (lambda ()
           (let ([address (sqlite-backup-address backup)])
-            (if (eqv? address 0)
-                (void)
-                (let ([code (begin (sqlite-backup-address-set! backup 0)
-                                   (set-connection-backup! (sqlite-backup-destination backup) #f)
-                                   (sqlite3-backup-finish address))])
-                  (if (fx= code SQLITE_OK)
-                      (void)
-                      (code-failure who code (sqlite3-errstr code) '())))))))))
+            (cond
+              [(hook-problem who (sqlite-backup-source backup))]
+              [(hook-problem who (sqlite-backup-destination backup))]
+              [(eqv? address 0) (void)]
+              [else
+               (let ([code (begin (sqlite-backup-address-set! backup 0)
+                                  (set-connection-backup! (sqlite-backup-destination backup) #f)
+                                  (sqlite3-backup-finish address))])
+                 (if (fx= code SQLITE_OK)
+                     (void)
+                     (code-failure who code (sqlite3-errstr code) '())))]))))))
 
   (define sqlite-open-blob
     (case-lambda
@@ -1885,16 +1903,17 @@
     (deliver
       (with-connection (sqlite-blob-connection blob)
         (let ([connection (sqlite-blob-connection blob)] [address (sqlite-blob-address blob)])
-          (if (eqv? address 0)
-              (void)
-              (begin
-                (sqlite-blob-address-set! blob 0)
-                (let ([code (calling connection (sqlite3-blob-close address))])
-                  (cond
-                    [(take-failure! connection)]
-                    [(fx= code SQLITE_OK) (void)]
-                    [(open? connection) (sqlite-failure who connection code '() #f)]
-                    [else (code-failure who code (sqlite3-errstr code) '())]))))))))
+          (cond
+            [(hook-problem who connection)]
+            [(eqv? address 0) (void)]
+            [else
+             (sqlite-blob-address-set! blob 0)
+             (let ([code (calling connection (sqlite3-blob-close address))])
+               (cond
+                 [(take-failure! connection)]
+                 [(fx= code SQLITE_OK) (void)]
+                 [(open? connection) (sqlite-failure who connection code '() #f)]
+                 [else (code-failure who code (sqlite3-errstr code) '())]))])))))
 
   (define sqlite-checkpoint
     (case-lambda
@@ -1949,15 +1968,17 @@
       (deliver
         (with-connection connection
           (or (connection-problem who connection)
-              (let ([code (calling connection
-                            (sqlite3-load-extension (sqlite-connection-address connection) file
-                              entry message))])
-                (let ([text (bytevector-u64-native-ref message 0)])
-                  (if (fx= code SQLITE_OK)
-                      (void)
-                      (let ([reason (if (eqv? text 0) (sqlite3-errstr code) (c-string->string text))])
-                        (unless (eqv? text 0) (sqlite3-free text))
-                        (code-failure who code reason (list path)))))))))))
+              (let* ([code (calling connection
+                             (sqlite3-load-extension (sqlite-connection-address connection) file
+                               entry message))]
+                     [text (bytevector-u64-native-ref message 0)]
+                     [reason (and (not (fx= code SQLITE_OK))
+                                  (if (eqv? text 0) (sqlite3-errstr code) (c-string->string text)))])
+                (unless (eqv? text 0) (sqlite3-free text))
+                (cond
+                  [(take-failure! connection)]
+                  [reason (code-failure who code reason (list path))]
+                  [else (void)])))))))
 
   (define (sqlite-limit connection name)
     (define who 'sqlite-limit)

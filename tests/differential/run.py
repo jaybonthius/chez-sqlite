@@ -212,7 +212,6 @@ AUTHORIZER_SETUP = [
     "CREATE TRIGGER wi INSTEAD OF INSERT ON w BEGIN INSERT INTO p(x) VALUES (new.x); END",
 ]
 
-# The actions SQLite documents, by the names Python gives their codes.
 ACTIONS = ["create-index", "create-table", "create-temp-index", "create-temp-table", "create-temp-trigger",
            "create-temp-view", "create-trigger", "create-view", "delete", "drop-index", "drop-table",
            "drop-temp-index", "drop-temp-table", "drop-temp-trigger", "drop-temp-view", "drop-trigger",
@@ -306,7 +305,6 @@ def run_binding(case_list):
     return results
 
 
-# An action is written as a field starting "!", after the result's own.
 def parse_result(fields):
     actions = tuple(f for f in fields if f.startswith("!"))
     fields = [f for f in fields if not f.startswith("!")]
