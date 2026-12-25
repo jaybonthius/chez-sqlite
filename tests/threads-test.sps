@@ -3,17 +3,16 @@
 (define long-query
   "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000000) SELECT count(*) FROM c")
 
-;; An allocation waits for a collection, which waits for every running
-;; thread.
-(define (longest-allocation-during thunk)
-  (let ([done? #f])
-    (let ([wait (spawn (lambda () (let ([r (thunk)]) (set! done? #t) r)))])
-      (let loop ([worst 0.0])
-        (if done?
-            (begin (wait) worst)
-            (let ([start (now)])
-              (make-bytevector 1000000)
-              (loop (max worst (milliseconds-since start)))))))))
+;; A collection waits for every running thread, so a call that holds
+;; collections up lets hardly any finish before it returns. The bytevector
+;; is written to because the compiler drops an allocation nothing uses.
+(define (collections-during thunk)
+  (let* ([done? #f] [before (collections)]
+         [wait (spawn (lambda () (let ([r (thunk)]) (set! done? #t) r)))])
+    (let loop ()
+      (if done?
+          (let ([count (- (collections) before)]) (wait) count)
+          (begin (bytevector-u8-set! (make-bytevector 1000000) 0 1) (loop))))))
 
 (test "threads may share one connection"
   (let ([db (sqlite-open ":memory:")])
@@ -47,14 +46,14 @@
 
 (test "other threads collect while a query runs"
   (let ([db (sqlite-open ":memory:")])
-    (check (< (longest-allocation-during (lambda () (sqlite-value db long-query))) 100))
+    (check (> (collections-during (lambda () (sqlite-value db long-query))) 5))
     (sqlite-close db)))
 
 (test "other threads collect while a thread waits for a connection a query holds"
   (let ([db (sqlite-open ":memory:")])
     (let ([query (spawn (lambda () (sqlite-value db long-query)))])
       (sleep-milliseconds 50)
-      (check (< (longest-allocation-during (lambda () (sqlite-changes db) (sqlite-value db "SELECT 1"))) 100))
+      (check (> (collections-during (lambda () (sqlite-changes db) (sqlite-value db "SELECT 1"))) 5))
       (query))
     (sqlite-close db)))
 
@@ -63,9 +62,9 @@
     (sqlite-execute holder "CREATE TABLE t(a)")
     (sqlite-begin holder (sqlite-transaction-mode immediate))
     (sqlite-set-busy-timeout! waiter 1000)
-    (check (< (longest-allocation-during
+    (check (> (collections-during
                 (lambda () (guard (c [(sqlite-busy-error? c) #t]) (sqlite-execute waiter "INSERT INTO t VALUES (1)"))))
-              100))
+              5))
     (sqlite-rollback holder)
     (sqlite-close waiter)
     (sqlite-close holder)))
@@ -78,7 +77,7 @@
     (do ([i 0 (fx+ i 1)]) ((fx= i 64)) (sqlite-execute db "INSERT INTO t VALUES (randomblob(1048576))"))
     (let ([s (sqlite-prepare db "SELECT 1")])
       (sqlite-close db)
-      (check (< (longest-allocation-during (lambda () (sqlite-finalize s))) 100)))
+      (check (> (collections-during (lambda () (sqlite-finalize s))) 5)))
     (check (not (file-exists? (string-append path "-wal"))))
     (delete-file path)))
 
