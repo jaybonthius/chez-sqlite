@@ -26,7 +26,12 @@
     (lambda (i) (let* ([d (sqlite-open ":memory:")] [b (make-sqlite-backup db d)])
                   (sqlite-backup-step b -1) (sqlite-backup-finish b) (sqlite-close d)))
     (lambda (i) (let ([d (sqlite-open ":memory:")]) (sqlite-prepare d "SELECT 1") (sqlite-close d)))
-    (lambda (i) (sqlite-open ":memory:"))))
+    (lambda (i) (sqlite-open ":memory:"))
+    (lambda (i)
+      (sqlite-set-authorizer! db (lambda (action . rest) (not (eq? action 'attach))))
+      (guard (c [(sqlite-error? c) #t]) (sqlite-execute db "ATTACH ':memory:' AS other"))
+      (sqlite-value db "SELECT count(*) FROM t")
+      (sqlite-set-authorizer! db #f))))
 
 (define (run! n)
   (do ([i 0 (fx+ i 1)]) ((fx= i n))
